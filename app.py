@@ -1596,7 +1596,8 @@ def extract_comments(html_text: str, strategy: str = "auto",
 # KORPUS-AUFBAU & BEREINIGUNG
 # ============================================================
 CORPUS_COLUMNS = [
-    "kommentar_id", "datei", "community", "plattform", "thread_titel", "url",
+    "kommentar_id", "datei", "community", "markt", "forum", "modell", "thread_nr",
+    "plattform", "thread_titel", "url",
     "position", "autor", "autor_pseudonym", "datum_roh", "datum", "sprache", "sprache_quelle",
     "zeichen", "woerter", "text", "zitierter_text", "ist_zitatantwort",
     "dupe_status", "dupe_ref", "qualitaet", "ausschlussgrund", "extraktion_strategie",
@@ -1685,6 +1686,136 @@ def is_junk(text: str) -> str:
     return ""
 
 
+# Dateinamen-Schema für größere Netnographien: market_forum_planemodel_number
+# (z. B. India_exampleA_A320_03.mhtml). Das Forum darf selbst Unterstriche enthalten —
+# deshalb von beiden Enden her lesen: erstes Stück = Markt, letztes = Nummer,
+# vorletztes = Modell, alles dazwischen = Forum.
+def parse_filename_meta(filename: str) -> dict:
+    stem = re.sub(r"\.(html?|mhtml|mht|txt)$", "", safe_str(filename), flags=re.I)
+    stem = re.sub(r"\s*\(\d+\)$", "", stem).strip()      # Browser-Duplikat "… (1)"
+    parts = [x.strip() for x in stem.split("_") if x.strip()]
+    out = {"markt": "", "forum": "", "modell": "", "thread_nr": "", "schema_ok": False}
+    if len(parts) >= 4 and parts[-1].isdigit():
+        out.update(markt=parts[0], forum="_".join(parts[1:-2]), modell=parts[-2],
+                   thread_nr=parts[-1], schema_ok=True)
+    elif len(parts) == 3 and not parts[-1].isdigit():
+        out.update(markt=parts[0], forum=parts[1], modell=parts[2], schema_ok=True)
+    elif len(parts) >= 2:
+        out.update(markt=parts[0], forum="_".join(parts[1:]))
+    return out
+
+
+CODING_EXPORT_COLUMNS = ["Market", "Forum", "Model", "Username", "Aussage"]
+
+
+def coding_export_frame(corpus: pd.DataFrame, klarname: bool = False) -> pd.DataFrame:
+    """Eingabedatei für das Qual Coding Tool: 1 Zeile = 1 analysierbarer Kommentar."""
+    ok = corpus[corpus["qualitaet"] == "ok"]
+    user = ok["autor"] if klarname else ok["autor_pseudonym"]
+    out = pd.DataFrame({
+        "Market": ok["markt"].replace("", "Unbekannt"),
+        "Forum": ok["forum"].replace("", "Unbekannt"),
+        "Model": ok["modell"].replace("", "Unbekannt"),
+        "Username": user.replace("", "(ohne Namen)"),
+        "Aussage": ok["text"],
+    })
+    return out.reset_index(drop=True)
+
+
+def frames_to_xlsx(sheets: Dict[str, pd.DataFrame]) -> bytes:
+    buf = io.BytesIO()
+    used = set()
+    with pd.ExcelWriter(buf, engine="xlsxwriter") as xw:
+        for name, df in sheets.items():
+            sn = unique_sheet_name(name, used)
+            df.to_excel(xw, sheet_name=sn, index=False)
+            ws = xw.sheets[sn]
+            for i, col in enumerate(df.columns):
+                width = 80 if col in ("Aussage", "text") else min(
+                    40, max(10, len(str(col)) + 2,
+                            int(df[col].astype(str).str.len().quantile(0.9)) + 2 if len(df) else 0))
+                ws.set_column(i, i, width)
+            ws.freeze_panes(1, 0)
+            if len(df.columns):
+                ws.autofilter(0, 0, len(df), len(df.columns) - 1)
+    return buf.getvalue()
+
+
+def _user_stats_by(ok: pd.DataFrame, keys: List[str]) -> pd.DataFrame:
+    """Kommentare, Nutzer und Konzentration je Gruppe."""
+    rows = []
+    groups = ok.groupby(keys, dropna=False) if keys else [((), ok)]
+    for k, g in groups:
+        k = k if isinstance(k, tuple) else (k,)
+        named = g[g["autor"] != ""]
+        counts = named["autor"].value_counts()
+        n_users = int(len(counts))
+        row = {key: (val or "Unbekannt") for key, val in zip(keys, k)}
+        row.update({
+            "Threads (Dateien)": int(g["datei"].nunique()),
+            "Kommentare": int(len(g)),
+            "Nutzer": n_users,
+            "Ø Kommentare je Nutzer": round(len(named) / n_users, 2) if n_users else 0.0,
+            "Median Kommentare je Nutzer": float(counts.median()) if n_users else 0.0,
+            "Nutzer mit 1 Kommentar": int((counts == 1).sum()),
+            "Nutzer mit 2–5": int(((counts >= 2) & (counts <= 5)).sum()),
+            "Nutzer mit 6–10": int(((counts >= 6) & (counts <= 10)).sum()),
+            "Nutzer mit >10": int((counts > 10).sum()),
+            "Anteil aktivster Nutzer": round(counts.iloc[0] / len(named), 3) if n_users else 0.0,
+            "Anteil Top-10 % Nutzer": (round(counts.head(max(1, int(n_users * 0.1))).sum()
+                                             / len(named), 3) if n_users else 0.0),
+            "Kommentare ohne Nutzername": int((g["autor"] == "").sum()),
+        })
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    if keys and len(df):
+        df = df.sort_values(keys).reset_index(drop=True)
+    return df
+
+
+def build_user_stats(corpus: pd.DataFrame, klarname: bool = False) -> Dict[str, pd.DataFrame]:
+    """Wie viele Kommentare stammen von wie vielen Nutzern — gesamt und je Markt/Forum/Modell."""
+    ok = corpus[corpus["qualitaet"] == "ok"].copy()
+    for c in ("markt", "forum", "modell"):
+        ok[c] = ok[c].replace("", "Unbekannt")
+    out = {
+        "Gesamt": _user_stats_by(ok, []),
+        "je Markt": _user_stats_by(ok, ["markt"]),
+        "je Forum": _user_stats_by(ok, ["markt", "forum"]),
+        "je Modell": _user_stats_by(ok, ["markt", "modell"]),
+        "je Markt-Forum-Modell": _user_stats_by(ok, ["markt", "forum", "modell"]),
+    }
+    named = ok[ok["autor"] != ""]
+    if len(named):
+        name_col = "autor" if klarname else "autor_pseudonym"
+        g = named.groupby(name_col)
+        rank = pd.DataFrame({
+            "Kommentare": g.size(),
+            "Märkte": g["markt"].nunique(),
+            "Foren": g["forum"].nunique(),
+            "Modelle": g["modell"].nunique(),
+            "Threads": g["datei"].nunique(),
+            "Märkte (Liste)": g["markt"].agg(lambda x: ", ".join(sorted(set(x)))),
+            "Modelle (Liste)": g["modell"].agg(lambda x: ", ".join(sorted(set(x)))),
+        }).sort_values("Kommentare", ascending=False)
+        rank.insert(1, "Anteil an allen Kommentaren", (rank["Kommentare"] / len(named)).round(4))
+        rank.index.name = "Username"
+        out["Nutzer-Ranking"] = rank.reset_index()
+        # Nutzer, die in mehreren Märkten auftauchen, verzerren den Marktvergleich
+        out["Markt-übergreifende Nutzer"] = out["Nutzer-Ranking"][
+            out["Nutzer-Ranking"]["Märkte"] > 1].reset_index(drop=True)
+    # Ausfall je Datei: was wurde extrahiert, was ging verloren
+    fx = corpus.groupby("datei").agg(
+        Markt=("markt", "first"), Forum=("forum", "first"), Modell=("modell", "first"),
+        Extrahiert=("kommentar_id", "size"),
+        Analysierbar=("qualitaet", lambda x: int((x == "ok").sum())),
+        Duplikate=("dupe_status", lambda x: int((x == "duplikat").sum())),
+    ).reset_index().rename(columns={"datei": "Datei"})
+    fx["Ausgeschlossen"] = fx["Extrahiert"] - fx["Analysierbar"]
+    out["je Datei"] = fx
+    return out
+
+
 def build_corpus(file_results: List[dict], salt: str,
                  exclusion_patterns: List[str] = None,
                  dedupe_scope: str = "global") -> Tuple[pd.DataFrame, dict]:
@@ -1730,6 +1861,10 @@ def build_corpus(file_results: List[dict], salt: str,
                 "kommentar_id": cid,
                 "datei": fname,
                 "community": community,
+                "markt": safe_str(fr.get("markt")),
+                "forum": safe_str(fr.get("forum")),
+                "modell": safe_str(fr.get("modell")),
+                "thread_nr": safe_str(fr.get("thread_nr")),
                 "plattform": safe_str(fr.get("plattform") or ex.get("platform")),
                 "thread_titel": safe_str(fr.get("thread_titel") or ex.get("thread_title")),
                 "url": safe_str(fr.get("url") or ex.get("url")),
@@ -2542,6 +2677,7 @@ def explode_codes(corpus: pd.DataFrame, coded: pd.DataFrame,
         for sc in subs:
             rows.append({
                 "kommentar_id": r.kommentar_id, "datei": r.datei, "community": r.community,
+                "markt": r.markt, "forum": r.forum, "modell": r.modell,
                 "plattform": r.plattform, "thread_titel": r.thread_titel, "url": r.url,
                 "autor": r.autor, "autor_pseudonym": r.autor_pseudonym, "datum": r.datum,
                 "sprache": r.sprache, "obercode": s2o.get(sc.lower(), "Unzugeordnet"),
@@ -2551,8 +2687,8 @@ def explode_codes(corpus: pd.DataFrame, coded: pd.DataFrame,
                 "text": r.text,
             })
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=[
-        "kommentar_id", "datei", "community", "plattform", "thread_titel", "url", "autor",
-        "autor_pseudonym", "datum", "sprache", "obercode", "subcode", "sentiment",
+        "kommentar_id", "datei", "community", "markt", "forum", "modell", "plattform",
+        "thread_titel", "url", "autor", "autor_pseudonym", "datum", "sprache", "obercode", "subcode", "sentiment",
         "relevanz", "sprecherrolle", "text"])
 
 
@@ -2793,6 +2929,9 @@ def source_register(corpus: pd.DataFrame, file_results: List[dict]) -> pd.DataFr
         rows.append({
             "datei": name,
             "community": safe_str(fr.get("community")),
+            "markt": safe_str(fr.get("markt")),
+            "forum": safe_str(fr.get("forum")),
+            "modell": safe_str(fr.get("modell")),
             "plattform": safe_str(fr.get("plattform") or ex.get("platform")),
             "thread_titel": safe_str(fr.get("thread_titel") or ex.get("thread_title")),
             "url": safe_str(fr.get("url") or ex.get("url")),
@@ -4380,8 +4519,11 @@ if fixed_salt:
 # ============================================================
 # SCHRITT 1 — Dateien
 # ============================================================
-step_header(1, "Communities hochladen", "Ein HTML-Export je Diskussion. Drag & Drop.",
+step_header(1, "Communities hochladen", "Ein HTML-/MHTML-Export je Diskussion. Drag & Drop.",
             done=bool(SS["files"]))
+st.caption("Dateinamen-Schema: **Markt_Forum_Flugzeugmodell_Nummer.mhtml** "
+           "(z. B. `India_exampleA_A320_03.mhtml`). Markt, Forum und Modell werden daraus "
+           "übernommen und lassen sich im Datei-Check korrigieren.")
 
 uploads = st.file_uploader("HTML-/MHTML-Dateien", type=["html", "htm", "mhtml", "mht", "txt"],
                            accept_multiple_files=True, label_visibility="collapsed")
@@ -4470,8 +4612,12 @@ if uploads:
         # genau die Felder, die das Quellenregister sonst per Hand braucht.
         abruf = parse_rfc_date(dmeta.get("abrufdatum_roh", "")) or \
             datetime.now().strftime("%Y-%m-%d")
+        fm = parse_filename_meta(up.name)
         SS["file_meta"].setdefault(up.name, {
-            "community": re.sub(r"\.(html?|mhtml|mht|txt)$", "", up.name, flags=re.I)[:60],
+            "community": (fm["forum"] if fm["schema_ok"] else
+                          re.sub(r"\.(html?|mhtml|mht|txt)$", "", up.name, flags=re.I))[:60],
+            "markt": fm["markt"], "forum": fm["forum"], "modell": fm["modell"],
+            "thread_nr": fm["thread_nr"], "schema_ok": fm["schema_ok"],
             "plattform": "", "thread_titel": safe_str(dmeta.get("thread_titel")),
             "url": safe_str(dmeta.get("url")),
             "abrufdatum": abruf,
@@ -4546,6 +4692,9 @@ for name, f in SS["files"].items():
         "Plattform": ex.get("platform", ""),
         "Ø Zeichen": int(sum(lens) / len(lens)) if lens else 0,
         "Max Zeichen": max(lens) if lens else 0,
+        "Markt": m.get("markt", ""),
+        "Forum": m.get("forum", ""),
+        "Modell": m.get("modell", ""),
         "Community": m["community"],
         "Thread-Titel": m["thread_titel"] or ex.get("thread_title", ""),
         "URL": m["url"] or ex.get("url", ""),
@@ -4570,6 +4719,19 @@ if n_bad:
 else:
     st.success(f"Alle {len(pf_df)} Dateien sauber extrahiert.")
 
+_no_schema = pf_df[(pf_df["Markt"] == "") | (pf_df["Modell"] == "")]["Datei"].tolist()
+if _no_schema:
+    st.warning(f"**{len(_no_schema)} Datei(en) folgen nicht dem Schema "
+               f"Markt_Forum_Modell_Nummer** — Markt/Modell bitte in der Tabelle nachtragen, "
+               f"sonst landen sie im Export unter „Unbekannt“: " + ", ".join(_no_schema[:8])
+               + (" …" if len(_no_schema) > 8 else ""))
+# Tippfehler im Dateinamen ("Inida") erzeugen stillschweigend einen eigenen Markt
+st.caption("Erkannte Märkte: " + (", ".join(
+    f"{k} ({v})" for k, v in pf_df["Markt"].replace("", "—").value_counts().items()))
+    + " · Modelle: " + (", ".join(
+    f"{k} ({v})" for k, v in pf_df["Modell"].replace("", "—").value_counts().items()))
+    + " — Schreibvarianten hier prüfen, jede Variante zählt als eigene Gruppe.")
+
 edited = st.data_editor(
     pf_df, use_container_width=True, hide_index=True, key="pf_editor",
     disabled=["Datei", "Status", "Kommentare", "Herkunft", "Konfidenz", "Strategie",
@@ -4582,6 +4744,9 @@ for _, r in edited.iterrows():
     m = SS["file_meta"].get(r["Datei"])
     if m:
         m["community"] = safe_str(r["Community"]) or "Unbekannt"
+        m["markt"] = safe_str(r["Markt"])
+        m["forum"] = safe_str(r["Forum"])
+        m["modell"] = safe_str(r["Modell"])
         m["thread_titel"] = safe_str(r["Thread-Titel"])
         m["url"] = safe_str(r["URL"])
         m["abrufdatum"] = safe_str(r["Abrufdatum"])
@@ -4670,6 +4835,8 @@ if st.button("Korpus erzeugen", type="primary"):
         m = SS["file_meta"][name]
         ex = SS["extractions"].get(name, {})
         file_results.append({"name": name, "community": m["community"],
+                             "markt": m.get("markt", ""), "forum": m.get("forum", ""),
+                             "modell": m.get("modell", ""), "thread_nr": m.get("thread_nr", ""),
                              "plattform": m["plattform"] or ex.get("platform", ""),
                              "thread_titel": m["thread_titel"] or ex.get("thread_title", ""),
                              "url": m["url"] or ex.get("url", ""),
@@ -4721,6 +4888,78 @@ with st.expander("📋 Korpus ansehen / Ausschlüsse prüfen"):
         st.dataframe(corpus[corpus["qualitaet"] != "ok"][
             ["kommentar_id", "community", "ausschlussgrund", "woerter", "text"]].head(300),
             use_container_width=True, hide_index=True)
+
+
+sub_step("Export für das Qual Coding Tool",
+         "Spalten Market · Forum · Model · Username · Aussage — ohne LLM, direkt aus dem Korpus.")
+ce1, ce2 = st.columns([1.2, 1])
+ce_mode = ce1.radio("Umfang", ["Gesamtdokument", "Pro Markt (eine Datei je Markt)"],
+                    horizontal=True, key="ce_mode")
+ce_klar = ce2.radio("Username", ["Pseudonym", "Klarname"], horizontal=True, key="ce_klar",
+                    help="Pseudonyme reichen für 'wer schreibt wie viel'. Klarnamen nur, "
+                         "wenn die Weitergabe datenschutzrechtlich geklärt ist.") == "Klarname"
+_ce_df = coding_export_frame(corpus, klarname=ce_klar)
+_stamp = datetime.now().strftime("%Y%m%d")
+_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_str(p_name) or "netnography")[:40]
+if _ce_df.empty:
+    st.warning("Keine analysierbaren Kommentare für den Export.")
+elif ce_mode == "Gesamtdokument":
+    st.download_button(f"Gesamtdokument herunterladen ({len(_ce_df)} Aussagen)",
+                       frames_to_xlsx({"Aussagen": _ce_df}),
+                       file_name=f"{_proj}_coding_gesamt_{_stamp}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       type="primary")
+else:
+    import zipfile
+    _markets = sorted(_ce_df["Market"].unique())
+    _zbuf = io.BytesIO()
+    _files = {}
+    for mk in _markets:
+        _mk_safe = re.sub(r"[^A-Za-z0-9_-]+", "_", mk)[:40] or "Unbekannt"
+        _files[mk] = (f"{_proj}_coding_{_mk_safe}_{_stamp}.xlsx",
+                      frames_to_xlsx({"Aussagen": _ce_df[_ce_df["Market"] == mk]
+                                      .reset_index(drop=True)}))
+    with zipfile.ZipFile(_zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for fn, data in _files.values():
+            zf.writestr(fn, data)
+    st.download_button(f"Alle {len(_markets)} Märkte als ZIP", _zbuf.getvalue(),
+                       file_name=f"{_proj}_coding_pro_markt_{_stamp}.zip",
+                       mime="application/zip", type="primary")
+    _cols = st.columns(min(4, len(_markets)))
+    for i, mk in enumerate(_markets):
+        fn, data = _files[mk]
+        _cols[i % len(_cols)].download_button(
+            f"{mk} ({int((_ce_df['Market'] == mk).sum())})", data, file_name=fn,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"ce_dl_{i}")
+with st.expander("Vorschau Coding-Export"):
+    st.dataframe(_ce_df.head(50), use_container_width=True, hide_index=True)
+
+sub_step("Nutzer-Statistik",
+         "Wie viele Kommentare stammen von wie vielen Nutzern — gesamt, je Markt, Forum und Modell.")
+_us = build_user_stats(corpus, klarname=ce_klar)
+_g = _us["Gesamt"].iloc[0] if len(_us["Gesamt"]) else None
+if _g is not None:
+    u1, u2, u3, u4 = st.columns(4)
+    u1.metric("Kommentare", f"{int(_g['Kommentare']):,}".replace(",", "."))
+    u2.metric("Nutzer", f"{int(_g['Nutzer']):,}".replace(",", "."))
+    u3.metric("Ø Kommentare je Nutzer", _g["Ø Kommentare je Nutzer"])
+    u4.metric("Nutzer mit nur 1 Kommentar", int(_g["Nutzer mit 1 Kommentar"]))
+_tabs = st.tabs(["je Markt", "je Forum", "je Modell", "Markt × Forum × Modell",
+                 "Nutzer-Ranking", "je Datei"])
+for _t, _k in zip(_tabs, ["je Markt", "je Forum", "je Modell", "je Markt-Forum-Modell",
+                          "Nutzer-Ranking", "je Datei"]):
+    with _t:
+        if _k in _us:
+            st.dataframe(_us[_k].head(500), use_container_width=True, hide_index=True)
+        else:
+            st.caption("Keine Nutzernamen erkannt.")
+if "Markt-übergreifende Nutzer" in _us and len(_us["Markt-übergreifende Nutzer"]):
+    st.info(f"{len(_us['Markt-übergreifende Nutzer'])} Nutzer schreiben in mehr als einem "
+            f"Markt. Beim Marktvergleich mitdenken: Dieselbe Stimme zählt dann in beiden.")
+st.download_button("Nutzer-Statistik als Excel", frames_to_xlsx(_us),
+                   file_name=f"{_proj}_nutzerstatistik_{_stamp}.xlsx",
+                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 # ============================================================
@@ -4776,9 +5015,11 @@ with st.expander("⚡ Tempo, Kosten & Robustheit"):
                                    "eine Zusammenfassung von zwei Beiträgen ist keine Erkenntnis.")
     sub_summaries = st.checkbox("Auch Subthemen verdichten (mehr Calls, mehr Kosten)", value=False)
 
-split_options = ["community", "plattform", "datei", "sprache", "sprecherrolle", "obercode"]
+split_options = ["markt", "forum", "modell", "community", "plattform", "datei", "sprache",
+                 "sprecherrolle", "obercode"]
 splits_selected = st.multiselect(
-    "Auswertung splitten nach", split_options, default=["community"],
+    "Auswertung splitten nach", split_options,
+    default=["markt"] if (corpus["markt"] != "").any() else ["community"],
     help="Erzeugt Kreuztabellen inkl. Basis-N je Spalte.")
 
 # Kostenschätzung vor dem Lauf — keine Überraschungen
