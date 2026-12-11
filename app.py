@@ -555,12 +555,64 @@ _LANG_STOP = {
     "nl": {"het","een","niet","dat","van","voor","maar","ook","heb","zijn","deze","erg","omdat"},
     "pl": {"nie","jest","się","tak","tego","ale","jak","bardzo","tylko","czy","dla"},
     "pt": {"que","não","uma","para","com","mais","como","mas","muito","porque","quando","também"},
+    "tl": {"ang","ng","mga","ako","hindi","ito","po","lang","naman","talaga","yung","kasi","siya","sila","ko","mo","pero","rin","din","kami","namin"},
+    # Hindi in lateinischer Schrift ("Hinglish") — auf YouTube aus Indien die Regel, nicht die Ausnahme
+    "hi": {"hai","nahi","nahin","bhi","mein","aur","kya","bahut","tha","hain","yeh","woh","kuch","accha","acha","ekdum","sahi","bhai","kar","raha","rahe","hota","wala","wali"},
+    "id": {"yang","dan","tidak","ini","itu","dengan","untuk","saya","ada","juga","sangat","sudah","bisa","kalau","karena"},
+}
+
+# Nicht-lateinische Schriften: eindeutig über Unicode-Blöcke (Reihenfolge = Priorität)
+_SCRIPT_LANG = [
+    ("ko", r"[\uac00-\ud7af\u1100-\u11ff]"),           # Hangul
+    ("ja", r"[\u3040-\u30ff]"),                          # Hiragana/Katakana (vor Han!)
+    ("zh", r"[\u4e00-\u9fff\u3400-\u4dbf]"),            # Han
+    ("hi", r"[\u0900-\u097f]"),                          # Devanagari (Hindi, Marathi …)
+    ("bn", r"[\u0980-\u09ff]"), ("pa", r"[\u0a00-\u0a7f]"), ("gu", r"[\u0a80-\u0aff]"),
+    ("ta", r"[\u0b80-\u0bff]"), ("te", r"[\u0c00-\u0c7f]"), ("kn", r"[\u0c80-\u0cff]"),
+    ("ml", r"[\u0d00-\u0d7f]"), ("th", r"[\u0e00-\u0e7f]"),
+    ("ar", r"[\u0600-\u06ff]"), ("he", r"[\u0590-\u05ff]"), ("el", r"[\u0370-\u03ff]"),
+    ("ru", r"[\u0400-\u04ff]"),
+]
+_SCRIPT_RE = [(lg, re.compile(rx)) for lg, rx in _SCRIPT_LANG]
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\u3400-\u4dbf]")
+
+LANG_NAMES = {
+    "de": "Deutsch", "en": "Englisch", "fr": "Französisch", "es": "Spanisch", "it": "Italienisch",
+    "nl": "Niederländisch", "pl": "Polnisch", "pt": "Portugiesisch", "tl": "Filipino/Tagalog",
+    "hi": "Hindi", "id": "Indonesisch", "ko": "Koreanisch", "ja": "Japanisch", "zh": "Chinesisch",
+    "bn": "Bengalisch", "pa": "Panjabi", "gu": "Gujarati", "ta": "Tamil", "te": "Telugu",
+    "kn": "Kannada", "ml": "Malayalam", "th": "Thai", "ar": "Arabisch", "he": "Hebräisch",
+    "el": "Griechisch", "ru": "Russisch", "tr": "Türkisch", "vi": "Vietnamesisch", "ms": "Malaiisch",
+    "ur": "Urdu", "uk": "Ukrainisch", "sv": "Schwedisch", "da": "Dänisch", "no": "Norwegisch",
+    "fi": "Finnisch", "cs": "Tschechisch", "hu": "Ungarisch", "ro": "Rumänisch",
 }
 
 
+def lang_name(code: str) -> str:
+    c = safe_str(code).lower()
+    return LANG_NAMES.get(c, c or "unbekannt") if c != "?" else "unbekannt"
+
+
+def word_count(text: str) -> int:
+    """Wörter zählen, auch für Sprachen ohne Leerzeichen: Chinesisch/Japanisch ≈ 1,5 Zeichen
+    pro Wort. Sonst würde ein ganzer chinesischer Absatz als '1 Wort' gelten und als zu kurz
+    aussortiert."""
+    t = safe_str(text)
+    cjk = len(_CJK_RE.findall(t))
+    rest = _CJK_RE.sub(" ", t).split()
+    return len(rest) + int(round(cjk / 1.5))
+
+
 def detect_lang_simple(text: str) -> str:
-    """Stopwort-basierte Spracherkennung. Bewusst simpel: transparent und offline."""
-    toks = re.findall(r"[a-zà-ÿąćęłńóśźż]+", safe_str(text).lower())
+    """Erst Schrift (Hangul, Han, Devanagari …), dann Stopwörter. Bewusst simpel: transparent
+    und offline. Die Vorsortierung liefert zusätzlich die Sprache per KI (genauer)."""
+    t = safe_str(text)
+    letters = len(re.findall(r"\w", t))
+    if letters:
+        for lg, rx in _SCRIPT_RE:
+            if len(rx.findall(t)) / letters >= 0.2:
+                return lg
+    toks = re.findall(r"[a-zà-ÿąćęłńóśźż]+", t.lower())
     if len(toks) < 4:
         return "?"
     ts = set(toks)
@@ -1878,7 +1930,7 @@ def is_junk(text: str) -> str:
         if pat.search(t):
             return "boilerplate"
     words = t.split()
-    if len(words) < 4:
+    if word_count(t) < 4:
         return "zu_wenig_woerter"
     # Reine Linklisten
     if len(re.findall(r"https?://", t)) >= 3 and len(words) < 30:
@@ -1991,7 +2043,16 @@ def normalize_study(raw: dict) -> dict:
     return {"thema": safe_str(raw.get("thema")), "kontext": safe_str(raw.get("kontext")),
             "fragen": [safe_str(f) for f in fragen if safe_str(f)],
             "bezug_name": safe_str(raw.get("bezug_name")) or "Bezug",
-            "bezug_werte": werte, "felder": felder, "themen": themen}
+            "bezug_werte": werte, "felder": felder, "themen": themen,
+            "uebersetzung": safe_str(raw.get("uebersetzung")) or "Deutsch"}
+
+
+TRANSLATION_TARGETS = {"Deutsch": "German", "Englisch": "English", "Keine": ""}
+
+
+def translation_target(study: dict) -> str:
+    """Zielsprache (englischer Name für den Prompt) oder '' = keine Übersetzung."""
+    return TRANSLATION_TARGETS.get(study.get("uebersetzung") or "Deutsch", "German")
 
 
 def bezug_values(study: dict) -> List[str]:
@@ -2244,7 +2305,12 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
     named = ok[ok["autor"] != ""]
     likes = pd.to_numeric(ok["likes"], errors="coerce").fillna(0)
     jahre = pd.to_numeric(ok["jahr"], errors="coerce").dropna().astype(int)
-    langs = ok["sprache"].replace("?", "unbekannt").value_counts()
+    _lang = ok["sprache"]
+    if presort is not None and len(presort) and "sprache_ki" in presort.columns:
+        _ki = ok[["kommentar_id"]].merge(presort[["kommentar_id", "sprache_ki"]], how="left")
+        _ki = _ki["sprache_ki"].fillna("").values
+        _lang = pd.Series([k or s for k, s in zip(_ki, ok["sprache"])], index=ok.index)
+    langs = _lang.apply(lang_name).value_counts()
     declared = {k: v for k, v in (declared or {}).items() if v}
     n_decl = sum(declared.values())
 
@@ -2274,7 +2340,8 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
         ("Antworten", f"{(ok['beitragsart'] == 'antwort').mean():.0%}" if len(ok) else "–",
          "Anteil Beiträge, die auf andere antworten — Diskussion statt Monolog"),
         ("Likes", _fmt_int(likes.sum()), "Zustimmung zu den analysierten Kommentaren"),
-        ("Sprachen", _fmt_int(len(langs)), ", ".join(f"{k} {v}" for k, v in langs.head(5).items())),
+        ("Sprachen", _fmt_int(len(langs.drop("unbekannt", errors="ignore"))),
+         ", ".join(f"{k} {v}" for k, v in langs.head(6).items())),
     ]
     if n_decl:
         kpis.append(("Diskussionsumfang der Quellen", _fmt_int(n_decl),
@@ -2298,12 +2365,13 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
         "je Bezug (Datei)": by("bezug", study.get("bezug_name") or "Bezug"),
         "je Jahr": (jahre.value_counts().sort_index().rename_axis("Jahr")
                     .reset_index(name="Kommentare")),
+        "je Sprache": langs.rename_axis("Sprache").reset_index(name="Kommentare"),
         "Quellenliste": ok.groupby("datei").agg(
             Markt=("markt", "first"), Plattform=("forum", "first"), Titel=("thread_titel", "first"),
             Link=("url", "first"), Kommentare=("kommentar_id", "size"),
             Nutzer=("autor", lambda x: x[x != ""].nunique())).reset_index()
             .rename(columns={"datei": "Datei"}).assign(
-            **{"Laut Seite": lambda d: d["Datei"].map(declared).fillna("")}),
+            **{"Laut Seite": lambda d: d["Datei"].map(declared).astype("Int64")}),
     }
     if rel is not None:
         bn = study.get("bezug_name") or "Bezug"
@@ -2356,7 +2424,8 @@ def fact_sheet_html(fs: dict, study: dict, projekt: str = "") -> str:
     bn = study.get("bezug_name") or "Bezug"
     blocks = [("Kommentare je Markt", bars(t.get("je Markt"), "Markt")),
               ("Kommentare je Plattform", bars(t.get("je Plattform"), "Plattform")),
-              ("Kommentare je Jahr", bars(t.get("je Jahr"), "Jahr", limit=30))]
+              ("Kommentare je Jahr", bars(t.get("je Jahr"), "Jahr", limit=30)),
+              ("Kommentare je Sprache", bars(t.get("je Sprache"), "Sprache"))]
     if "je Oberthema" in t:
         blocks.append(("Relevante Kommentare je Oberthema", bars(t["je Oberthema"], "Oberthema", limit=20)))
     if f"je {bn} (Kommentar)" in t:
@@ -2412,6 +2481,10 @@ def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stu
         for c in ("themen", "fragen"):
             ok[c] = [[] for _ in range(len(ok))]
         ok["felder"] = [{} for _ in range(len(ok))]
+    for c in ("sprache_ki", "uebersetzung"):
+        if c not in ok.columns:
+            ok[c] = ""
+        ok[c] = ok[c].fillna("")
     for c in ("themen", "fragen"):
         ok[c] = ok[c].apply(lambda x: x if isinstance(x, list) else [])
     ok["felder"] = ok["felder"].apply(lambda x: x if isinstance(x, dict) else {})
@@ -2438,7 +2511,10 @@ def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stu
     out["Beitragsart"] = ok["beitragsart"].values
     out["Antwort auf"] = (ok["antwort_auf"] if klarname else ok["antwort_auf_pseudonym"]).values
     out["Likes"] = ok["likes"].values
+    out["Sprache"] = ok["sprache_ki"].where(ok["sprache_ki"] != "", ok["sprache"]).apply(lang_name).values
     out["Aussage"] = ok["text"].values
+    if ok["uebersetzung"].astype(bool).any():
+        out[f"Übersetzung ({study.get('uebersetzung') or 'Deutsch'})"] = ok["uebersetzung"].values
     out = out.reset_index(drop=True)
     out["_themen_liste"] = list(ok["themen"].values)
     out["_fragen_liste"] = list(ok["fragen"].values)
@@ -2500,7 +2576,9 @@ def to_wide_layout(long_df: pd.DataFrame, study: dict) -> pd.DataFrame:
     cols = {}
     for b in bezug_values(study) + [UNKLAR]:
         sub = long_df[long_df[bn] == b]
-        cols[b] = [f"[{r['Kommentar-ID']} · {r['Market']}] {r['Aussage']}" for _, r in sub.iterrows()]
+        tr = next((c for c in long_df.columns if c.startswith("Übersetzung")), None)
+        cols[b] = [f"[{r['Kommentar-ID']} · {r['Market']}] {r['Aussage']}"
+                   + (f"\n→ {r[tr]}" if tr and r[tr] else "") for _, r in sub.iterrows()]
     n = max([len(v) for v in cols.values()] + [0])
     return pd.DataFrame({k: v + [""] * (n - len(v)) for k, v in cols.items() if v})
 
@@ -2574,7 +2652,7 @@ def build_corpus(file_results: List[dict], salt: str,
                 "sprache": detect_lang_simple(text),
                 "sprache_quelle": "erkannt",
                 "zeichen": len(text),
-                "woerter": len(text.split()),
+                "woerter": word_count(text),
                 "text": text,
                 "zitierter_text": safe_str(c.get("quoted_text")),
                 "ist_zitatantwort": bool(safe_str(c.get("quoted_text"))),
@@ -3710,7 +3788,10 @@ For EVERY comment below return one object:
 - "fragen": list of research question numbers (1, 2, …) this comment contributes to.
 - "felder": object with one value per field below. Use only allowed values where given;
   "" if the comment does not state it. Never infer from usernames.
-
+- "sprache": ISO 639-1 code of the language the comment is written in (e.g. "en", "de", "hi",
+  "ko", "zh", "tl"). Hindi or other Indian languages written in Latin letters count as that
+  language (e.g. "hi"), not English. Mixed comments: the dominant language.
+{_translation_rule(study)}
 THEMES:
 {themes or "- (none)"}
 
@@ -3720,7 +3801,17 @@ FIELDS:
 COMMENTS:
 {chr(10).join(lines)}
 
-Answer as JSON: {{"items": [{{"id": 1, "relevant": true, "bezug": "{(vals + [MIXED])[0]}", "themen": ["..."], "fragen": [1], "felder": {example_fields}}}]}}"""
+Answer as JSON: {{"items": [{{"id": 1, "relevant": true, "bezug": "{(vals + [MIXED])[0]}", "themen": ["..."], "fragen": [1], "felder": {example_fields}, "sprache": "en", "uebersetzung": ""}}]}}"""
+
+
+def _translation_rule(study: dict) -> str:
+    tgt = translation_target(study)
+    if not tgt:
+        return '- "uebersetzung": always "".'
+    keep = "English" if tgt == "English" else f"{tgt} or English"
+    return (f'- "uebersetzung": if the comment is RELEVANT and NOT written in {keep}: a faithful, '
+            f'complete {tgt} translation (keep tone, slang and emphasis; no summary, no comments). '
+            f'Otherwise "".')
 
 
 def _parse_presort(txt: str, local_ids: List[int], study: dict, log: RunLog,
@@ -3754,10 +3845,14 @@ def _parse_presort(txt: str, local_ids: List[int], study: dict, log: RunLog,
             if f["werte"]:
                 v = next((w for w in f["werte"] if w.lower() == v.lower()), "")
             felder[f["feld"]] = v[:80]
+        lang = re.sub(r"[^a-z]", "", safe_str(o.get("sprache") or o.get("language")).lower())[:3]
         out[lid] = {"relevant": bool(rel),
                     "bezug_kommentar": bez_ok.get(safe_str(o.get("bezug")).lower(), UNKLAR),
                     "themen": list(dict.fromkeys(themen)) if rel else [],
-                    "fragen": fragen if rel else [], "felder": felder}
+                    "fragen": fragen if rel else [], "felder": felder,
+                    "sprache_ki": lang,
+                    "uebersetzung": safe_str(o.get("uebersetzung") or o.get("translation"))
+                    if rel else ""}
     return out
 
 
@@ -3767,8 +3862,11 @@ def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
     """Vorsortierung je Datei in Batches (gemeinsamer Thread-Kontext), mit Antwort-Kontext.
     Mechanik wie die Kodierung: abgeschnittene Batches werden halbiert, Fehlende einzeln
     nachgeholt; was dann noch fehlt, wird als NICHT_KLASSIFIZIERT geführt — nie still."""
-    cols = ["kommentar_id", "relevant", "bezug_kommentar", "themen", "fragen", "felder", "status"]
+    cols = ["kommentar_id", "relevant", "bezug_kommentar", "themen", "fragen", "felder",
+            "sprache_ki", "uebersetzung", "status"]
     work = corpus[corpus["qualitaet"] == "ok"]
+    _tgt = translation_target(study)
+    _keep_langs = {"en"} | ({"de"} if _tgt == "German" else set())
     if work.empty:
         return pd.DataFrame(columns=cols)
     n_fields = len(study.get("felder", []))
@@ -3790,6 +3888,10 @@ def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
             return {}
         items = [{"id": i + 1, "text": r["text"], "reply_to": r["antwort_auf"],
                   "parent": r["parent"]} for i, r in enumerate(rows)]
+        # Übersetzungen kosten Output-Tokens: grob 1 Token je 3 Zeichen (CJK: je Zeichen ~1)
+        tr_budget = 0 if not _tgt else sum(
+            min(len(r["text"]), 1800) // (1 if r["sprache"] in ("zh", "ja", "ko") else 3)
+            for r in rows if r["sprache"] not in _keep_langs)
         local_ids = [it["id"] for it in items]
         bezug_ctx = f"{rows[0]['kommentar_id']}…{rows[-1]['kommentar_id']} ({len(rows)})"
         prompt = build_presort_prompt(items, study, ctx["titel"], ctx["bezug"])
@@ -3800,7 +3902,7 @@ def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
         try:
             txt, tok, cost, finish, cached = call_llm_cached(
                 prompt, SYSTEM_PRESORT,
-                max_tokens=min(300 + (90 + 25 * n_fields) * len(items), 6000),
+                max_tokens=min(300 + (100 + 25 * n_fields) * len(items) + tr_budget, 12000),
                 temperature=0.0, llm_cfg=cfg, validate=_valid, use_cache=use_cache)
             log.account(tok, cost, cached)
         except Exception as e:
@@ -3851,7 +3953,8 @@ def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
         else:
             log.add("Vorsortierung", "NICHT_KLASSIFIZIERT", "Auch einzeln keine gültige Antwort", cid)
             rows.append({"kommentar_id": cid, "relevant": True, "bezug_kommentar": UNKLAR,
-                         "themen": [], "fragen": [], "felder": {}, "status": "NICHT_KLASSIFIZIERT"})
+                         "themen": [], "fragen": [], "felder": {}, "sprache_ki": "",
+                         "uebersetzung": "", "status": "NICHT_KLASSIFIZIERT"})
     return pd.DataFrame(rows, columns=cols)
 
 
@@ -5530,9 +5633,18 @@ with st.expander("Studien-Setup", expanded=not (_src.get("thema") or _src.get("f
                                                                    width="large"),
                        "werte": st.column_config.TextColumn("Erlaubte Werte (Komma, leer = frei)")})
 
+    _tr_opts = list(TRANSLATION_TARGETS)
+    _uebers = st.selectbox(
+        "Übersetzung fremdsprachiger Kommentare", _tr_opts,
+        index=_tr_opts.index(_src.get("uebersetzung", "Deutsch"))
+        if _src.get("uebersetzung", "Deutsch") in _tr_opts else 0, key=f"st_tr_{_v}",
+        help="Die Vorsortierung übersetzt relevante Kommentare, die weder in dieser Sprache noch "
+             "auf Englisch sind (Hindi, Koreanisch, Chinesisch, Filipino …). Das Original bleibt "
+             "in 'Aussage' — die Übersetzung kommt als eigene Spalte daneben.")
+
 _study_raw = {"thema": _thema, "kontext": _kontext, "fragen": _fragen_txt, "bezug_name": _bn,
               "bezug_werte": _bw.to_dict("records"), "felder": _fe.to_dict("records"),
-              "themen": _src.get("themen", [])}
+              "themen": _src.get("themen", []), "uebersetzung": _uebers}
 study = normalize_study(_study_raw)
 SS["study"] = study
 with st.expander("Setup speichern"):
