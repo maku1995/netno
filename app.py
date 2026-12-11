@@ -1936,7 +1936,6 @@ STUDY_PRESETS = {
             "Drivers of interest, likes & dislikes: Which cabin features trigger enthusiasm or complaints?",
             "Sharing motives: Why do passengers share, e.g. recommendation, experience report, warning, enthusiasm?",
             "Expectations: Which wishes for today's and future widebody cabins are expressed?",
-            "Source: Only creators who have demonstrably flown the A350 or B787; age, gender and class where identifiable",
         ],
         "bezug_name": "Flugzeugmodell",
         "bezug_werte": [
@@ -1946,12 +1945,9 @@ STUDY_PRESETS = {
         "felder": [
             {"feld": "Airline", "beschreibung": "Airline, auf die sich das Erlebnis bezieht, wie im Text genannt", "werte": ""},
             {"feld": "Kabinenklasse", "beschreibung": "Genannte Reiseklasse", "werte": "Economy, Premium Economy, Business, First, Unklar"},
-            {"feld": "Flugerfahrung belegt", "beschreibung": "Schreibt die Person, selbst mit A350 oder 787 geflogen zu sein? 'ja' nur bei eigener Erfahrung, nicht bei Hörensagen oder Spotting", "werte": "ja, nein, unklar"},
             {"feld": "Valenz", "beschreibung": "Grundton gegenüber dem besprochenen Flugzeug/Kabinenmerkmal", "werte": "positiv, negativ, gemischt, neutral"},
             {"feld": "Teilmotiv", "beschreibung": "Warum wird geteilt?", "werte": "Empfehlung, Erfahrungsbericht, Warnung, Begeisterung, Frage, Meinung ohne Erfahrung, Sonstiges"},
             {"feld": "Wunsch/Erwartung", "beschreibung": "Äußert die Person einen Wunsch oder eine Erwartung an heutige oder künftige Kabinen?", "werte": "ja, nein"},
-            {"feld": "Alter", "beschreibung": "Nur wenn die Person ihr Alter selbst nennt (Zahl oder Spanne), sonst leer — nie schätzen", "werte": ""},
-            {"feld": "Geschlecht", "beschreibung": "Nur wenn die Person es selbst angibt ('as a woman…'). Nie aus dem Namen ableiten", "werte": "weiblich, männlich, divers, unklar"},
         ],
         "themen": [
             {"thema": "Sitzkomfort", "beschreibung": "Sitzbreite, Sitzabstand/Beinfreiheit, Sitzanordnung (3-3-3 vs. 3-4-3, 2-4-2), Polsterung, Liegeposition, Flachbett"},
@@ -2233,6 +2229,170 @@ def build_user_stats(corpus: pd.DataFrame, klarname: bool = False,
     fx["Ausgeschlossen"] = fx["Extrahiert"] - fx["Analysierbar"]
     out["je Datei"] = fx
     return out
+
+
+# ── Gesamtanalyse / Fact Sheet ──────────────────────────────────────────────
+def _fmt_int(n) -> str:
+    return f"{int(n):,}".replace(",", ".")
+
+
+def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], study: dict,
+                     declared: Optional[Dict[str, int]] = None) -> dict:
+    """Kennzahlen für Bericht und Präsentation. Jede Zahl hat eine eindeutige Basis —
+    Kommentare mit mehreren Themen werden in Summen nie doppelt gezählt."""
+    ok = corpus[corpus["qualitaet"] == "ok"]
+    named = ok[ok["autor"] != ""]
+    likes = pd.to_numeric(ok["likes"], errors="coerce").fillna(0)
+    jahre = pd.to_numeric(ok["jahr"], errors="coerce").dropna().astype(int)
+    langs = ok["sprache"].replace("?", "unbekannt").value_counts()
+    declared = {k: v for k, v in (declared or {}).items() if v}
+    n_decl = sum(declared.values())
+
+    funnel = [("Beiträge aus den Quellen extrahiert", len(corpus)),
+              ("nach Bereinigung analysierbar (ohne Dubletten, Müll, Zitate)", len(ok))]
+    rel = None
+    if presort is not None and len(presort):
+        rel = ok.merge(presort, on="kommentar_id")
+        rel = rel[rel["relevant"]]
+        funnel.append(("für die Studie relevant (KI-Vorsortierung)", len(rel)))
+        funnel.append(("davon einem Oberthema zugeordnet", int((rel["themen"].apply(len) > 0).sum())))
+
+    kpis = [
+        ("Kommentare analysiert", _fmt_int(len(ok)), f"aus {_fmt_int(len(corpus))} extrahierten Beiträgen"),
+        ("Quellen", _fmt_int(ok["datei"].nunique()), "Threads, Videos, Artikel"),
+        ("Plattformen", _fmt_int(ok["forum"].replace("", "Unbekannt").nunique()),
+         ", ".join(sorted(ok["forum"].replace("", "Unbekannt").unique()))[:120]),
+        ("Märkte", _fmt_int(ok["markt"].replace("", "Unbekannt").nunique()),
+         ", ".join(sorted(ok["markt"].replace("", "Unbekannt").unique()))[:120]),
+        ("Verschiedene Nutzer", _fmt_int(named["autor"].nunique()),
+         f"Ø {len(named) / max(1, named['autor'].nunique()):.1f} Kommentare je Nutzer"),
+        ("Wörter Originalton", _fmt_int(ok["woerter"].sum()),
+         f"≈ {ok['woerter'].sum() / 250:.0f} Buchseiten · Ø {ok['woerter'].mean():.0f} Wörter je Kommentar"
+         if len(ok) else ""),
+        ("Zeitraum", f"{jahre.min()}–{jahre.max()}" if len(jahre) else "–",
+         f"{len(jahre.unique())} Jahre abgedeckt" if len(jahre) else "kein Datum erkannt"),
+        ("Antworten", f"{(ok['beitragsart'] == 'antwort').mean():.0%}" if len(ok) else "–",
+         "Anteil Beiträge, die auf andere antworten — Diskussion statt Monolog"),
+        ("Likes", _fmt_int(likes.sum()), "Zustimmung zu den analysierten Kommentaren"),
+        ("Sprachen", _fmt_int(len(langs)), ", ".join(f"{k} {v}" for k, v in langs.head(5).items())),
+    ]
+    if n_decl:
+        kpis.append(("Diskussionsumfang der Quellen", _fmt_int(n_decl),
+                     "Kommentare laut Quellseiten (nur Seiten mit Angabe) — Reichweite, nicht Basis"))
+    if rel is not None:
+        kpis.insert(1, ("Relevante Kommentare", _fmt_int(len(rel)),
+                        f"{len(rel) / max(1, len(ok)):.0%} der analysierten"))
+
+    def by(col, label):
+        g = ok.assign(**{col: ok[col].replace("", "Unbekannt")}).groupby(col)
+        t = pd.DataFrame({"Quellen": g["datei"].nunique(), "Kommentare": g.size(),
+                          "Nutzer": g["autor"].agg(lambda x: x[x != ""].nunique()),
+                          "Wörter": g["woerter"].sum()}).sort_values("Kommentare", ascending=False)
+        t["Anteil"] = (t["Kommentare"] / max(1, len(ok))).round(3)
+        return t.reset_index().rename(columns={col: label})
+
+    tables = {
+        "Trichter": pd.DataFrame(funnel, columns=["Stufe", "Kommentare"]),
+        "je Markt": by("markt", "Markt"),
+        "je Plattform": by("forum", "Plattform"),
+        "je Bezug (Datei)": by("bezug", study.get("bezug_name") or "Bezug"),
+        "je Jahr": (jahre.value_counts().sort_index().rename_axis("Jahr")
+                    .reset_index(name="Kommentare")),
+        "Quellenliste": ok.groupby("datei").agg(
+            Markt=("markt", "first"), Plattform=("forum", "first"), Titel=("thread_titel", "first"),
+            Link=("url", "first"), Kommentare=("kommentar_id", "size"),
+            Nutzer=("autor", lambda x: x[x != ""].nunique())).reset_index()
+            .rename(columns={"datei": "Datei"}).assign(
+            **{"Laut Seite": lambda d: d["Datei"].map(declared).fillna("")}),
+    }
+    if rel is not None:
+        bn = study.get("bezug_name") or "Bezug"
+        ex = rel.explode("themen").dropna(subset=["themen"])
+        th = (ex.groupby("themen").agg(Kommentare=("kommentar_id", "nunique"),
+                                       Nutzer=("autor", lambda x: x[x != ""].nunique()))
+              .sort_values("Kommentare", ascending=False).reset_index()
+              .rename(columns={"themen": "Oberthema"}))
+        th["Anteil an relevanten"] = (th["Kommentare"] / max(1, len(rel))).round(3)
+        tables["je Oberthema"] = th
+        tables[f"je {bn} (Kommentar)"] = (rel["bezug_kommentar"].value_counts()
+                                          .rename_axis(bn).reset_index(name="Kommentare"))
+        if study.get("fragen"):
+            tables["je Forschungsfrage"] = pd.DataFrame(
+                [{"Frage": f"F{i}", "Wortlaut": q,
+                  "Kommentare": int(rel["fragen"].apply(lambda x, i=i: i in x).sum())}
+                 for i, q in enumerate(study["fragen"], 1)])
+        for f in [f for f in study.get("felder", []) if f["werte"]]:
+            vc = rel["felder"].apply(lambda d, f=f: d.get(f["feld"]) or "nicht genannt").value_counts()
+            tables[f"je {f['feld']}"] = vc.rename_axis(f["feld"]).reset_index(name="Kommentare")
+    return {"kpis": kpis, "tables": tables, "funnel": funnel}
+
+
+def fact_sheet_xlsx(fs: dict) -> bytes:
+    sheets = {"Kennzahlen": pd.DataFrame(fs["kpis"], columns=["Kennzahl", "Wert", "Erläuterung"])}
+    sheets.update(fs["tables"])
+    return frames_to_xlsx(sheets)
+
+
+def fact_sheet_html(fs: dict, study: dict, projekt: str = "") -> str:
+    """Eigenständige HTML-Seite (ohne externe Abhängigkeiten) für Bericht und Präsentation."""
+    e = html_module.escape
+    tiles = "".join(f'<div class="tile"><div class="v">{e(str(v))}</div><div class="l">{e(l)}</div>'
+                    f'<div class="n">{e(n)}</div></div>' for l, v, n in fs["kpis"])
+    top = max([n for _, n in fs["funnel"]] + [1])
+    funnel = "".join(f'<div class="fr"><div class="fl">{e(l)}</div><div class="fb"><span '
+                     f'style="width:{max(2, 100 * n / top):.1f}%"></span></div>'
+                     f'<div class="fn">{_fmt_int(n)}</div></div>' for l, n in fs["funnel"])
+
+    def bars(df, label_col, val_col="Kommentare", limit=12):
+        if df is None or df.empty:
+            return "<p class='muted'>keine Daten</p>"
+        d = df.head(limit)
+        mx = max(1, d[val_col].max())
+        return "".join(f'<div class="br"><div class="bl">{e(str(r[label_col]))}</div><div class="bb">'
+                       f'<span style="width:{max(2, 100 * r[val_col] / mx):.1f}%"></span></div>'
+                       f'<div class="bn">{_fmt_int(r[val_col])}</div></div>' for _, r in d.iterrows())
+
+    t = fs["tables"]
+    bn = study.get("bezug_name") or "Bezug"
+    blocks = [("Kommentare je Markt", bars(t.get("je Markt"), "Markt")),
+              ("Kommentare je Plattform", bars(t.get("je Plattform"), "Plattform")),
+              ("Kommentare je Jahr", bars(t.get("je Jahr"), "Jahr", limit=30))]
+    if "je Oberthema" in t:
+        blocks.append(("Relevante Kommentare je Oberthema", bars(t["je Oberthema"], "Oberthema", limit=20)))
+    if f"je {bn} (Kommentar)" in t:
+        blocks.append((f"Relevante Kommentare je {bn}", bars(t[f"je {bn} (Kommentar)"], bn)))
+    if "je Forschungsfrage" in t:
+        blocks.append(("Beiträge je Forschungsfrage", bars(t["je Forschungsfrage"], "Frage")))
+    grid = "".join(f'<section><h3>{e(h)}</h3>{b}</section>' for h, b in blocks)
+    qs = "".join(f"<li><b>F{i}</b> {e(q)}</li>" for i, q in enumerate(study.get("fragen", []), 1))
+    return f"""<!doctype html><html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Fact Sheet</title><style>
+:root{{--bg:#F6F7F9;--card:#fff;--ink:#1A1D23;--mut:#667085;--acc:#E63D50;--line:#E4E7ED}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#14161A;--card:#1E2127;--ink:#ECEEF2;--mut:#9AA3B2;--line:#2C3038}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
+main{{max-width:1100px;margin:0 auto;padding:32px 16px 48px}}h1{{font-size:28px;margin:0 0 4px}}h2{{font-size:18px;margin:32px 0 12px}}
+h3{{font-size:14px;margin:0 0 12px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.04em}}
+.sub{{color:var(--mut);margin:0 0 24px}}.tiles{{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}}
+.tile{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}}
+.tile .v{{font-size:30px;font-weight:700;color:var(--acc);line-height:1.1}}.tile .l{{font-weight:600;margin-top:4px}}
+.tile .n{{color:var(--mut);font-size:12.5px;margin-top:4px}}section{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}}
+.fr,.br{{display:grid;grid-template-columns:minmax(120px,38%) 1fr 64px;gap:10px;align-items:center;margin:6px 0}}
+.fb,.bb{{background:var(--line);border-radius:6px;height:14px;overflow:hidden}}.fb span,.bb span{{display:block;height:100%;background:var(--acc);border-radius:6px}}
+.fn,.bn{{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}}.fl,.bl{{font-size:13.5px;overflow-wrap:anywhere}}
+ol{{padding-left:20px}}.muted{{color:var(--mut)}}footer{{color:var(--mut);font-size:12.5px;margin-top:28px}}
+@media (max-width:560px){{.fr,.br{{grid-template-columns:1fr 56px}}.fb,.bb{{grid-column:1/-1;grid-row:2}}}}
+</style></head><body><main>
+<h1>{e(study.get("thema") or projekt or "Netnographie")}</h1>
+<p class="sub">Datenbasis der Netnographie{(" · " + e(projekt)) if projekt else ""} · Stand {datetime.now().strftime("%d.%m.%Y")}</p>
+<div class="tiles">{tiles}</div>
+<h2>Vom Rohmaterial zur Analysebasis</h2><section>{funnel}</section>
+<h2>Verteilung</h2><div class="grid">{grid}</div>
+{f"<h2>Forschungsfragen</h2><section><ol style='list-style:none;padding:0'>{qs}</ol></section>" if qs else ""}
+<footer>Kommentare mit mehreren Themen zählen je Thema einmal, in Gesamtsummen nur einmal.
+Nutzerzahlen beruhen auf Nutzernamen je Plattform; dieselbe Person mit mehreren Konten zählt mehrfach.
+„Diskussionsumfang laut Quellseiten“ beschreibt die Größe der Diskussionen, nicht die Analysebasis.</footer>
+</main></body></html>"""
 
 
 # ── Export für das Qual Coding Tool ─────────────────────────────────────────
@@ -6012,6 +6172,32 @@ else:
                        f"deduplizieren.")
     with st.expander("Vorschau"):
         st.dataframe(_shape(_long).head(50), use_container_width=True, hide_index=True)
+
+
+sub_step("Gesamtanalyse (Fact Sheet)",
+         "Die Datenbasis auf einen Blick — für Bericht, Methodenteil und Präsentation.")
+_declared = {n: ex.get("angegebene_gesamtzahl") for n, ex in SS["extractions"].items()
+             if ex.get("angegebene_gesamtzahl")}
+_fs = build_fact_sheet(corpus, _presort, _ps_study, _declared)
+_kc = st.columns(4)
+for i, (l, v, n) in enumerate(_fs["kpis"][:8]):
+    _kc[i % 4].metric(l, v, help=n or None)
+with st.expander("Alle Kennzahlen und Tabellen"):
+    st.dataframe(pd.DataFrame(_fs["kpis"], columns=["Kennzahl", "Wert", "Erläuterung"]),
+                 use_container_width=True, hide_index=True)
+    for _k, _t in _fs["tables"].items():
+        st.markdown(f"**{_k}**")
+        st.dataframe(_t, use_container_width=True, hide_index=True)
+fs1, fs2 = st.columns(2)
+fs1.download_button("Fact Sheet als HTML (zum Präsentieren)",
+                    fact_sheet_html(_fs, _ps_study, safe_str(p_name)).encode("utf-8"),
+                    file_name=f"{_proj}_fact_sheet_{_stamp}.html", mime="text/html", type="primary")
+fs2.download_button("Kennzahlen als Excel", fact_sheet_xlsx(_fs),
+                    file_name=f"{_proj}_kennzahlen_{_stamp}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+if _presort is None:
+    st.caption("Nach der Vorsortierung kommen Relevanz, Oberthemen, Forschungsfragen und "
+               "Zusatzspalten dazu.")
 
 
 # ============================================================
