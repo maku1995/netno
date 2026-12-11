@@ -1,7 +1,12 @@
-streamlit>=1.40
-pandas>=2.2
-requests>=2.31
-beautifulsoup4>=4.12
-lxml>=5.0
-openpyxl>=3.1
-xlsxwriter>=3.1
+streamlit>=1.50   # width="stretch" bei Buttons, Tabellen und Popover
+pandas
+requests
+openpyxl
+xlsxwriter
+python-docx
+matplotlib
+python-pptx>=1.0
+pyreadstat
+beautifulsoup4    # Netnography: HTML/MHTML-Foren lesen
+lxml              # Netnography: schneller, robuster HTML-Parser für BeautifulSoup
+# optional: pyodbc (SQL-Logging)
