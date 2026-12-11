@@ -41,11 +41,13 @@ from typing import List, Dict, Optional, Tuple, Any, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ── Optionale Abhängigkeiten ────────────────────────────────────────────────
+BS4_IMPORT_ERROR = ""
 try:
     from bs4 import BeautifulSoup, NavigableString, Tag
     HAS_BS4 = True
-except ImportError:
+except Exception as _e:  # nicht nur ImportError: auch kaputte Installationen sichtbar machen
     HAS_BS4 = False
+    BS4_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
 try:
     import lxml  # noqa: F401
@@ -5529,8 +5531,30 @@ SS.setdefault("presort", None)
 SS.setdefault("salt", hashlib.sha256(str(time.time()).encode()).hexdigest()[:16])
 
 if not HAS_BS4:
-    st.error("**BeautifulSoup4 fehlt.** Ohne HTML-Parser läuft nichts: "
-             "`pip install beautifulsoup4 lxml`")
+    import sys
+    import subprocess
+    st.error("**BeautifulSoup4 fehlt in der Python-Umgebung, in der diese App läuft.** "
+             "Ohne HTML-Parser läuft nichts.")
+    st.markdown(
+        "Häufigste Ursache: `pip` hat in eine **andere** Python-Installation installiert als "
+        "die, mit der Streamlit läuft (z. B. System-Python vs. venv/conda). Dieser Befehl "
+        "installiert garantiert in die richtige:")
+    st.code(f'"{sys.executable}" -m pip install beautifulsoup4 lxml', language="bash")
+    st.caption(f"Python dieser App: {sys.executable} · Version {sys.version.split()[0]} · "
+               f"Importfehler: {BS4_IMPORT_ERROR}")
+    if st.button("Jetzt in diese Umgebung installieren", type="primary"):
+        with st.spinner("Installiere beautifulsoup4 und lxml …"):
+            r = subprocess.run([sys.executable, "-m", "pip", "install", "beautifulsoup4", "lxml"],
+                               capture_output=True, text=True)
+        if r.returncode == 0:
+            st.success("Installiert. Bitte die App einmal neu starten (Terminal: Strg+C, dann "
+                       "erneut `streamlit run app.py`; in der Cloud: App neu starten/Reboot).")
+        else:
+            st.error("Installation fehlgeschlagen — Ausgabe:")
+        st.code((r.stdout + "\n" + r.stderr)[-3000:])
+    st.caption("Läuft die App in der Cloud (Streamlit Cloud, Azure)? Dann muss die "
+               "requirements.txt mit beautifulsoup4 und lxml im Repo/Branch liegen, aus dem "
+               "deployt wird, und die App danach neu gestartet werden.")
     st.stop()
 
 
