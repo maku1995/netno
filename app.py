@@ -42,12 +42,27 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ── Optionale Abhängigkeiten ────────────────────────────────────────────────
 BS4_IMPORT_ERROR = ""
+BS4_SOURCE = "installiert"
 try:
     from bs4 import BeautifulSoup, NavigableString, Tag
     HAS_BS4 = True
 except Exception as _e:  # nicht nur ImportError: auch kaputte Installationen sichtbar machen
-    HAS_BS4 = False
-    BS4_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
+    # Fallback: mitgelieferte Kopie (reines Python, MIT-Lizenz) im Ordner _vendor neben app.py.
+    # Damit läuft das Tool auch dort, wo niemand pip ausführen kann oder pip ins falsche
+    # Python installiert. Installierte Pakete haben Vorrang (append, nicht insert).
+    import sys as _sys
+    _vendor_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_vendor")
+    if os.path.isdir(_vendor_dir) and _vendor_dir not in _sys.path:
+        _sys.path.append(_vendor_dir)
+    for _m in [m for m in list(_sys.modules) if m == "bs4" or m.startswith("bs4.")]:
+        del _sys.modules[_m]
+    try:
+        from bs4 import BeautifulSoup, NavigableString, Tag
+        HAS_BS4 = True
+        BS4_SOURCE = "mitgeliefert (_vendor)"
+    except Exception as _e2:
+        HAS_BS4 = False
+        BS4_IMPORT_ERROR = f"{type(_e).__name__}: {_e} | Fallback: {type(_e2).__name__}: {_e2}"
 
 try:
     import lxml  # noqa: F401
