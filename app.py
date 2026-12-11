@@ -1238,6 +1238,190 @@ def _block_to_record(el, order: int) -> Optional[dict]:
     return _mk_record(text, quoted, author, date, order)
 
 
+# ── Strategie 0: exakte Plattform-Leser (Feld für Feld) ─────────────────────
+# Die generischen Strategien finden Kommentar-BLÖCKE und raten dann Autor und
+# Datum heraus. Bei verschachtelten Antworten (WordPress, YouTube) verschmelzen
+# sie Antworten mit dem Elternkommentar oder verlieren sie ganz; bei vBulletin
+# landen Profilangaben ("Join Date… Posts: 838") im Verbatim. Die Leser hier
+# kennen die Struktur und lesen Autor, Datum, Text, Antwort-auf und Likes aus
+# den dafür vorgesehenen Feldern.
+def _txt(el) -> str:
+    return norm_ws(el.get_text(" ", strip=True)) if el is not None else ""
+
+
+def _body_text(el) -> Tuple[str, str]:
+    """Text eines Inhaltsknotens (auf einer Kopie), Zitate herausgelöst."""
+    if el is None:
+        return "", ""
+    try:
+        node = _copy.copy(el)
+    except Exception:
+        node = el
+    return _extract_quotes(node)
+
+
+def _likes_int(s: str) -> str:
+    s = safe_str(s).replace(".", "").replace(",", "").strip()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kKmM]|Tsd\.?|Mio\.?)?$", s)
+    if not m:
+        return ""
+    n = float(m.group(1))
+    mult = {"k": 1e3, "m": 1e6, "tsd": 1e3, "tsd.": 1e3, "mio": 1e6, "mio.": 1e6}
+    return str(int(n * mult.get((m.group(2) or "").lower(), 1)))
+
+
+def _rec(text, quoted, author, date, order, role="beitrag", reply_to="", likes="") -> dict:
+    r = _mk_record(text, quoted, author, date, order, role)
+    r["reply_to"] = safe_str(reply_to)
+    r["likes"] = safe_str(likes)
+    return r
+
+
+def _sx_wordpress(soup) -> List[dict]:
+    out = []
+    for art in soup.select("article.comment-body, div.comment-body"):
+        li = art.find_parent("li", class_=re.compile(r"\bcomment\b"))
+        author = _txt(art.select_one(".comment-author .fn, .comment-author cite, .fn"))
+        t = art.select_one(".comment-metadata time, time")
+        date = (t.get("datetime") if t is not None else "") or _txt(art.select_one(".comment-metadata"))
+        text, quoted = _body_text(art.select_one(".comment-content") or art.find("p"))
+        reply_to = ""
+        if li is not None:
+            parent_li = li.find_parent("li", class_=re.compile(r"\bcomment\b"))
+            if parent_li is not None:
+                reply_to = _txt(parent_li.select_one(".comment-author .fn, .fn"))
+        if text:
+            out.append(_rec(text, quoted, author, date, len(out),
+                            "antwort" if reply_to else "beitrag", reply_to))
+    return out
+
+
+def _sx_wpforo(soup) -> List[dict]:
+    out = []
+    for post in soup.select("div.wpforo-post"):
+        a = post.select_one(".wpf-author-name a")
+        author = safe_str(a.get("title")) if a is not None and a.get("title") else _txt(a)
+        date = _txt(post.select_one(".wpf-post-date"))
+        text, quoted = _body_text(post.select_one(".wpforo-post-content"))
+        reply_to = _txt(post.select_one(".wpf-reply-to span"))
+        is_child = "wpf-child-post" in (post.get("class") or [])
+        likes = _txt(post.select_one(".wpf-reaction-count, .wpforo-like-count"))
+        if text:
+            out.append(_rec(text, quoted, author, date, len(out),
+                            "antwort" if is_child else "eroeffnungsbeitrag",
+                            reply_to, _likes_int(likes)))
+    return out
+
+
+def _sx_vbulletin(soup) -> List[dict]:
+    out = []
+    for msg in soup.select("div[id^=post_message_]"):
+        pid = re.sub(r"\D", "", safe_str(msg.get("id")))
+        box = soup.find(id=f"post{pid}") or msg.find_parent("table") or msg.parent
+        author = _txt(box.select_one("a.bigusername, .username, a[href*='/members/']"))
+        date = ""
+        head = box.select_one(".thead")
+        if head is not None:
+            m = re.search(r"[A-Z][a-z]{2} \d{1,2}, \d{4}(?:\s*\|\s*\d{1,2}:\d{2}\s*[ap]m)?|"
+                          r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}(?:,?\s*\d{1,2}:\d{2})?|"
+                          r"(?:Yesterday|Today|Gestern|Heute),?\s*\d{1,2}:\d{2}\s*(?:[ap]m)?",
+                          _txt(head))
+            date = m.group(0) if m else ""
+        try:
+            node = _copy.copy(msg)
+        except Exception:
+            node = msg
+        quoted_parts, reply_to = [], ""
+        # vBulletin-Zitat: <div><div><label>Quote:</label></div><div class=panel>…</div></div>
+        for lab in node.find_all("label"):
+            if re.match(r"^\s*(quote|zitat)\s*:?\s*$", lab.get_text(), re.I):
+                wrap = lab.find_parent("div")
+                wrap = wrap.parent if wrap is not None and wrap.parent is not node else wrap
+                if wrap is None:
+                    continue
+                by = wrap.find(string=re.compile(r"Originally Posted by|Zitat von", re.I))
+                if by is not None and by.parent is not None:
+                    s = by.parent.find("strong")
+                    reply_to = reply_to or _txt(s)
+                quoted_parts.append(_txt(wrap))
+                wrap.decompose()
+        text, q2 = _extract_quotes(node)
+        quoted = " || ".join([q for q in quoted_parts + [q2] if q])
+        likes = _txt(box.select_one(f"#post_thanks_button_likes_{pid}")) if pid else ""
+        if text:
+            out.append(_rec(text, quoted, author, date, len(out),
+                            "antwort" if reply_to else "beitrag", reply_to, _likes_int(likes)))
+    return out
+
+
+def _sx_youtube(soup) -> List[dict]:
+    out = []
+    for vm in soup.select("ytd-comment-view-model, ytd-comment-renderer"):
+        author = _txt(vm.select_one("#author-text"))
+        creator = False
+        if not author:
+            # Kommentare des Kanalinhabers tragen den Namen im Badge ("@casey @casey")
+            badge = _txt(vm.select_one("#author-comment-badge"))
+            author, creator = (badge.split()[0] if badge else ""), bool(badge)
+        date = _txt(vm.select_one("#published-time-text"))
+        date = re.sub(r"\s*\((bearbeitet|edited)\)\s*$", "", date)
+        text = _txt(vm.select_one("#content-text"))
+        likes = _likes_int(_txt(vm.select_one("#vote-count-middle")))
+        reply_to = ""
+        rr = vm.find_parent("ytd-comment-replies-renderer")
+        if rr is not None:
+            thread = rr.find_parent("ytd-comment-thread-renderer")
+            top = thread.select_one("#comment #author-text") if thread is not None else None
+            reply_to = _txt(top)
+        if text:
+            role = "kanalinhaber" if creator else ("antwort" if rr is not None else "beitrag")
+            out.append(_rec(text, "", author, date, len(out), role, reply_to, likes))
+    return out
+
+
+# (Name, Erkennung als CSS-Selektor, Leser). Reihenfolge = Priorität.
+STRUCTURED_EXTRACTORS = [
+    ("YouTube", "ytd-comment-view-model, ytd-comment-renderer", _sx_youtube),
+    ("wpForo", "div.wpforo-post .wpforo-post-content", _sx_wpforo),
+    ("vBulletin", "div[id^=post_message_]", _sx_vbulletin),
+    ("WordPress-Kommentare", "article.comment-body .comment-content, "
+                             "div.comment-body .comment-content", _sx_wordpress),
+]
+
+
+def _declared_total(soup) -> Optional[int]:
+    """Von der Seite angegebene Gesamtzahl der Kommentare (z. B. YouTube '10.253 Kommentare').
+    Damit wird sichtbar, welcher Anteil der Diskussion überhaupt gespeichert wurde."""
+    for sel in ("ytd-comments-header-renderer #count", "h2#count", ".comments-title",
+                "#comments-title", ".wpf-topic-stat-replies"):
+        el = soup.select_one(sel)
+        if el is not None:
+            m = re.search(r"(\d[\d.,]*)", _txt(el))
+            if m:
+                try:
+                    return int(re.sub(r"[.,]", "", m.group(1)))
+                except ValueError:
+                    pass
+    return None
+
+
+def _extract_structured(soup) -> Tuple[List[dict], float, List[str], str]:
+    for name, detect, fn in STRUCTURED_EXTRACTORS:
+        try:
+            if not soup.select_one(detect):
+                continue
+            recs = fn(soup)
+        except Exception as e:
+            return [], 0.0, [f"Exakter Leser '{name}' fehlgeschlagen: {e}"], name
+        if recs:
+            n_auth = sum(1 for r in recs if r["author"])
+            conf = 0.97 if n_auth >= 0.8 * len(recs) else 0.9
+            n_rep = sum(1 for r in recs if r.get("role") == "antwort")
+            return recs, conf, [f"Exakter Leser: {name} ({len(recs)} Beiträge, davon "
+                                f"{n_rep} Antworten, {n_auth} mit Autor)"], name
+    return [], 0.0, [], ""
+
+
 # ── Strategie 1: JSON-LD ────────────────────────────────────────────────────
 def _extract_jsonld(soup) -> Tuple[List[dict], float, List[str]]:
     out, warn = [], []
@@ -1509,7 +1693,18 @@ def extract_comments(html_text: str, strategy: str = "auto",
 
     def try_strategy(name: str):
         try:
-            if name == "jsonld":
+            if name == "structured":
+                # eigener Soup: _kill_boilerplate entfernt <footer>, und genau dort
+                # legen WordPress-Themes Autor und Datum ab
+                sx_soup = _soup(html_text)
+                for tag in sx_soup.find_all(["script", "style", "noscript"]):
+                    tag.decompose()
+                c, conf, w, sx_name = _extract_structured(sx_soup)
+                if sx_name and c:
+                    result["platform"] = sx_name
+                if not c and not w:
+                    return
+            elif name == "jsonld":
                 c, conf, w = _extract_jsonld(_soup(html_text))
             elif name == "microdata":
                 c, conf, w = _extract_microdata(soup)
@@ -1547,7 +1742,8 @@ def extract_comments(html_text: str, strategy: str = "auto",
             result["strategy_used"] = strategy
             return result
     else:
-        for name in ("selector", "jsonld", "microdata", "platform", "repeat", "paragraphs"):
+        for name in ("selector", "structured", "jsonld", "microdata", "platform", "repeat",
+                     "paragraphs"):
             try_strategy(name)
             if attempts and attempts[-1][2] >= 0.85 and len(attempts[-1][1]) >= 3:
                 break  # gute Strategie gefunden, Rest sparen
@@ -1562,7 +1758,8 @@ def extract_comments(html_text: str, strategy: str = "auto",
     result["confidence"] = round(float(conf), 2)
     result["warnings"] = list(warns)
     tried = {a[0] for a in attempts}
-    if plat:
+    result["angegebene_gesamtzahl"] = _declared_total(soup)
+    if plat and name != "structured":
         # Plattform nur als bestaetigt melden, wenn ihr Selektor auch gegriffen hat.
         result["platform"] = plat[0] if name == "platform" else f"vermutet: {plat[0]}"
         if name != "platform" and "platform" in tried:
@@ -1596,9 +1793,10 @@ def extract_comments(html_text: str, strategy: str = "auto",
 # KORPUS-AUFBAU & BEREINIGUNG
 # ============================================================
 CORPUS_COLUMNS = [
-    "kommentar_id", "datei", "community", "markt", "forum", "modell", "thread_nr",
+    "kommentar_id", "datei", "community", "markt", "forum", "bezug", "thread_nr",
     "plattform", "thread_titel", "url",
-    "position", "autor", "autor_pseudonym", "datum_roh", "datum", "sprache", "sprache_quelle",
+    "position", "beitragsart", "autor", "autor_pseudonym", "antwort_auf", "antwort_auf_pseudonym",
+    "likes", "datum_roh", "datum", "jahr", "jahr_genauigkeit", "sprache", "sprache_quelle",
     "zeichen", "woerter", "text", "zitierter_text", "ist_zitatantwort",
     "dupe_status", "dupe_ref", "qualitaet", "ausschlussgrund", "extraktion_strategie",
     "extraktion_konfidenz",
@@ -1642,6 +1840,13 @@ def parse_date_loose(raw: str) -> str:
     months = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "apr": 4, "mai": 5, "may": 5,
               "jun": 6, "jul": 7, "aug": 8, "sep": 9, "okt": 10, "oct": 10,
               "nov": 11, "dez": 12, "dec": 12}
+    m = re.search(r"\b([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\b", r)
+    if m and months.get(m.group(1)[:3].lower()):
+        try:
+            return datetime(int(m.group(3)), months[m.group(1)[:3].lower()],
+                            int(m.group(2))).strftime("%Y-%m-%d")
+        except Exception:
+            pass
     m = re.search(r"\b(\d{1,2})\.?\s*([A-Za-zÄÖÜäöü]{3})\w*\.?\s*(\d{4})", r)
     if m:
         d, mon, y = m.groups()
@@ -1686,58 +1891,159 @@ def is_junk(text: str) -> str:
     return ""
 
 
-# Dateinamen-Schema für größere Netnographien: market_forum_planemodel_number
-# (z. B. India_exampleA_A320_03.mhtml). Das Forum darf selbst Unterstriche enthalten —
-# deshalb von beiden Enden her lesen: erstes Stück = Markt, letztes = Nummer,
-# vorletztes = Modell, alles dazwischen = Forum.
+# Dateinamen-Schema: Markt_Quelle_Bezug[_Nr]  (z. B. USA_One_Mile_at_a_Time_Forum_mixed.mhtml,
+# UK_FlyerTalk_Forums_mixed_2.mhtml). Die Quelle darf selbst Unterstriche enthalten —
+# deshalb von beiden Enden her lesen: erstes Stück = Markt, optional letzte Zahl = Nummer,
+# danach das letzte Stück = Bezug, alles dazwischen = Quelle.
+BEZUG_ALIASES = {
+    "airbus": "Airbus", "a350": "Airbus", "a350-900": "Airbus", "a3501000": "Airbus",
+    "boeing": "Boeing", "787": "Boeing", "b787": "Boeing", "dreamliner": "Boeing",
+    "mixed": "Mixed", "mix": "Mixed", "both": "Mixed", "beide": "Mixed", "vs": "Mixed",
+}
+BEZUG_VALUES = ["Airbus", "Boeing", "Mixed"]
+FILE_EXT_RE = r"\.(html?|mhtml|mht|txt|csv|xlsx|xls)$"
+
+
 def parse_filename_meta(filename: str) -> dict:
-    stem = re.sub(r"\.(html?|mhtml|mht|txt)$", "", safe_str(filename), flags=re.I)
+    stem = re.sub(FILE_EXT_RE, "", safe_str(filename), flags=re.I)
     stem = re.sub(r"\s*\(\d+\)$", "", stem).strip()      # Browser-Duplikat "… (1)"
-    parts = [x.strip() for x in stem.split("_") if x.strip()]
-    out = {"markt": "", "forum": "", "modell": "", "thread_nr": "", "schema_ok": False}
-    if len(parts) >= 4 and parts[-1].isdigit():
-        out.update(markt=parts[0], forum="_".join(parts[1:-2]), modell=parts[-2],
-                   thread_nr=parts[-1], schema_ok=True)
-    elif len(parts) == 3 and not parts[-1].isdigit():
-        out.update(markt=parts[0], forum=parts[1], modell=parts[2], schema_ok=True)
-    elif len(parts) >= 2:
-        out.update(markt=parts[0], forum="_".join(parts[1:]))
+    parts = [x.strip() for x in re.split(r"_+", stem) if x.strip()]
+    out = {"markt": "", "forum": "", "bezug": "", "thread_nr": "", "schema_ok": False}
+    if len(parts) < 2:
+        return out
+    nr = parts.pop() if parts[-1].isdigit() and len(parts) >= 3 else ""
+    last = parts[-1]
+    if len(parts) >= 3:
+        bez = BEZUG_ALIASES.get(last.lower(), last)
+        out.update(markt=parts[0], forum=" ".join(parts[1:-1]), bezug=bez, thread_nr=nr,
+                   schema_ok=last.lower() in BEZUG_ALIASES)
+    else:
+        out.update(markt=parts[0], forum=" ".join(parts[1:]), thread_nr=nr)
     return out
 
 
-CODING_EXPORT_COLUMNS = ["Market", "Forum", "Model", "Username", "Aussage"]
+# ── Tabellen-Import (CSV/Excel aus Chrome-Plugins für Reddit, YouTube …) ────
+TABLE_COLUMN_HINTS = {
+    "text": ["comment", "comment text", "commenttext", "comment_text", "body", "text", "content",
+             "message", "kommentar", "textoriginal", "text_original", "selftext"],
+    "author": ["author", "username", "user", "author name", "authordisplayname",
+               "author_display_name", "name", "channel", "nutzer", "autor", "by"],
+    "date": ["date", "time", "published", "publishedat", "published_at", "created",
+             "created_utc", "createdat", "created_at", "timestamp", "datum", "updatedat"],
+    "likes": ["likes", "like count", "likecount", "like_count", "score", "upvotes", "ups",
+              "votes", "points"],
+    "reply_to": ["parent", "parent_author", "reply to", "in reply to", "replyto", "parent_id",
+                 "parentid"],
+    "url": ["url", "permalink", "link", "comment url", "commenturl"],
+}
 
 
-def coding_export_frame(corpus: pd.DataFrame, klarname: bool = False) -> pd.DataFrame:
-    """Eingabedatei für das Qual Coding Tool: 1 Zeile = 1 analysierbarer Kommentar."""
-    ok = corpus[corpus["qualitaet"] == "ok"]
-    user = ok["autor"] if klarname else ok["autor_pseudonym"]
-    out = pd.DataFrame({
-        "Market": ok["markt"].replace("", "Unbekannt"),
-        "Forum": ok["forum"].replace("", "Unbekannt"),
-        "Model": ok["modell"].replace("", "Unbekannt"),
-        "Username": user.replace("", "(ohne Namen)"),
-        "Aussage": ok["text"],
-    })
-    return out.reset_index(drop=True)
+def _pick_column(cols: List[str], field: str) -> str:
+    norm = {re.sub(r"[^a-z0-9]", "", c.lower()): c for c in cols}
+    for h in TABLE_COLUMN_HINTS[field]:
+        k = re.sub(r"[^a-z0-9]", "", h)
+        if k in norm:
+            return norm[k]
+    return ""
+
+
+def read_table_comments(raw: bytes, filename: str) -> Tuple[List[dict], dict, List[str]]:
+    """CSV/Excel-Export -> Kommentar-Datensätze. Spalten werden über Namen erkannt;
+    ohne erkennbare Textspalte wird laut abgebrochen statt geraten."""
+    warn: List[str] = []
+    try:
+        if filename.lower().endswith((".xlsx", ".xls")):
+            df = pd.read_excel(io.BytesIO(raw))
+        else:
+            txt, enc, w = decode_bytes(raw)
+            warn += w
+            sep = ";" if txt[:2000].count(";") > txt[:2000].count(",") else ","
+            df = pd.read_csv(io.StringIO(txt), sep=sep, dtype=str, keep_default_na=False)
+    except Exception as e:
+        return [], {}, [f"Tabelle nicht lesbar: {e}"]
+    cols = [str(c) for c in df.columns]
+    df.columns = cols
+    mapping = {f: _pick_column(cols, f) for f in TABLE_COLUMN_HINTS}
+    if not mapping["text"]:
+        # Fallback: die Spalte mit dem längsten Durchschnittstext
+        lens = {c: df[c].astype(str).str.len().mean() for c in cols}
+        mapping["text"] = max(lens, key=lens.get) if lens else ""
+        warn.append(f"Keine Textspalte am Namen erkannt — längste Spalte "
+                    f"'{mapping['text']}' verwendet. Bitte prüfen!")
+    recs = []
+    for _, r in df.iterrows():
+        text = norm_ws(r.get(mapping["text"], ""))
+        if not text:
+            continue
+        date = safe_str(r.get(mapping["date"], "")) if mapping["date"] else ""
+        if re.fullmatch(r"\d{9,10}(\.\d+)?", date):          # Unix-Zeit (Reddit created_utc)
+            date = datetime.fromtimestamp(float(date), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+        rec = _mk_record(text, "", safe_str(r.get(mapping["author"], "")) if mapping["author"] else "",
+                         date, len(recs))
+        rec["likes"] = _likes_int(r.get(mapping["likes"], "")) if mapping["likes"] else ""
+        rec["reply_to"] = safe_str(r.get(mapping["reply_to"], "")) if mapping["reply_to"] else ""
+        rec["role"] = "antwort" if rec["reply_to"] else "beitrag"
+        rec["url"] = safe_str(r.get(mapping["url"], "")) if mapping["url"] else ""
+        recs.append(rec)
+    warn.insert(0, "Tabellen-Import: " + ", ".join(f"{k}←'{v}'" for k, v in mapping.items() if v))
+    return recs, mapping, warn
+
+
+def table_extraction(recs: List[dict], warn: List[str]) -> dict:
+    """Tabellen-Datensätze in das Ergebnisformat von extract_comments bringen."""
+    w = list(warn)
+    if not recs:
+        w.append("0 Kommentare in der Tabelle")
+    elif not any(r["author"] for r in recs):
+        w.append("Keine Autorenspalte erkannt — N pro Autor nicht verfügbar")
+    return {"comments": recs, "strategy_used": "tabelle", "confidence": 0.95 if recs else 0.0,
+            "warnings": w, "thread_title": "", "url": "", "platform": "CSV/Excel-Export",
+            "attempts": [{"strategie": "tabelle", "treffer": len(recs), "konfidenz": 0.95}],
+            "angegebene_gesamtzahl": None}
+
+
+def estimate_year(datum_iso: str, datum_roh: str, abrufdatum: str) -> Tuple[str, str]:
+    """Jahr des Beitrags: exakt aus dem Datum, sonst aus relativen Angaben
+    ('vor 9 Jahren', '3 years ago') bezogen auf das Abrufdatum — dann als 'ca.' markiert."""
+    if datum_iso:
+        return datum_iso[:4], "exakt"
+    r = safe_str(datum_roh).lower()
+    m = re.search(r"(?:vor\s+)?(\d+|einem|einer|a|an|one)\s+"
+                  r"(jahr|jahren|year|years|monat|monaten|month|months|woche|wochen|week|weeks|"
+                  r"tag|tagen|day|days|stunde|stunden|hour|hours|minute|minuten|minutes)", r)
+    if not m:
+        return "", ""
+    n = int(m.group(1)) if m.group(1).isdigit() else 1
+    unit = m.group(2)
+    try:
+        ref = datetime.strptime(safe_str(abrufdatum)[:10], "%Y-%m-%d")
+    except ValueError:
+        ref = datetime.now()
+    days = n * (365 if unit.startswith(("jahr", "year")) else
+                30 if unit.startswith(("monat", "month")) else
+                7 if unit.startswith(("woche", "week")) else
+                1 if unit.startswith(("tag", "day")) else 0)
+    return str((ref - pd.Timedelta(days=days)).year), "ca."
 
 
 def frames_to_xlsx(sheets: Dict[str, pd.DataFrame]) -> bytes:
     buf = io.BytesIO()
     used = set()
     with pd.ExcelWriter(buf, engine="xlsxwriter") as xw:
+        wrap = xw.book.add_format({"text_wrap": True, "valign": "top"})
         for name, df in sheets.items():
             sn = unique_sheet_name(name, used)
             df.to_excel(xw, sheet_name=sn, index=False)
             ws = xw.sheets[sn]
             for i, col in enumerate(df.columns):
-                width = 80 if col in ("Aussage", "text") else min(
+                is_text = col in ("Aussage", "text") or col in BEZUG_VALUES + ["Unklar"]
+                width = 70 if is_text else min(
                     40, max(10, len(str(col)) + 2,
                             int(df[col].astype(str).str.len().quantile(0.9)) + 2 if len(df) else 0))
-                ws.set_column(i, i, width)
+                ws.set_column(i, i, width, wrap if is_text else None)
             ws.freeze_panes(1, 0)
             if len(df.columns):
-                ws.autofilter(0, 0, len(df), len(df.columns) - 1)
+                ws.autofilter(0, 0, max(1, len(df)), len(df.columns) - 1)
     return buf.getvalue()
 
 
@@ -1752,8 +2058,9 @@ def _user_stats_by(ok: pd.DataFrame, keys: List[str]) -> pd.DataFrame:
         n_users = int(len(counts))
         row = {key: (val or "Unbekannt") for key, val in zip(keys, k)}
         row.update({
-            "Threads (Dateien)": int(g["datei"].nunique()),
+            "Quellen (Dateien)": int(g["datei"].nunique()),
             "Kommentare": int(len(g)),
+            "davon Antworten": int((g["beitragsart"] == "antwort").sum()),
             "Nutzer": n_users,
             "Ø Kommentare je Nutzer": round(len(named) / n_users, 2) if n_users else 0.0,
             "Median Kommentare je Nutzer": float(counts.median()) if n_users else 0.0,
@@ -1773,18 +2080,28 @@ def _user_stats_by(ok: pd.DataFrame, keys: List[str]) -> pd.DataFrame:
     return df
 
 
-def build_user_stats(corpus: pd.DataFrame, klarname: bool = False) -> Dict[str, pd.DataFrame]:
-    """Wie viele Kommentare stammen von wie vielen Nutzern — gesamt und je Markt/Forum/Modell."""
+def build_user_stats(corpus: pd.DataFrame, klarname: bool = False,
+                     presort: Optional[pd.DataFrame] = None) -> Dict[str, pd.DataFrame]:
+    """Wie viele Kommentare stammen von wie vielen Nutzern — gesamt und je Markt/Quelle/Bezug,
+    nach der Vorsortierung zusätzlich je Thema."""
     ok = corpus[corpus["qualitaet"] == "ok"].copy()
-    for c in ("markt", "forum", "modell"):
+    for c in ("markt", "forum", "bezug"):
         ok[c] = ok[c].replace("", "Unbekannt")
+    ok = ok.rename(columns={"forum": "quelle"})
     out = {
         "Gesamt": _user_stats_by(ok, []),
         "je Markt": _user_stats_by(ok, ["markt"]),
-        "je Forum": _user_stats_by(ok, ["markt", "forum"]),
-        "je Modell": _user_stats_by(ok, ["markt", "modell"]),
-        "je Markt-Forum-Modell": _user_stats_by(ok, ["markt", "forum", "modell"]),
+        "je Quelle": _user_stats_by(ok, ["markt", "quelle"]),
+        "je Bezug": _user_stats_by(ok, ["markt", "bezug"]),
+        "je Markt-Quelle-Bezug": _user_stats_by(ok, ["markt", "quelle", "bezug"]),
     }
+    if presort is not None and len(presort):
+        ps = presort[["kommentar_id", "themen"]].explode("themen").dropna()
+        t = ok.merge(ps, on="kommentar_id")
+        if len(t):
+            out["je Thema"] = _user_stats_by(t.rename(columns={"themen": "thema"}), ["thema"])
+            out["je Thema und Markt"] = _user_stats_by(
+                t.rename(columns={"themen": "thema"}), ["thema", "markt"])
     named = ok[ok["autor"] != ""]
     if len(named):
         name_col = "autor" if klarname else "autor_pseudonym"
@@ -1792,21 +2109,18 @@ def build_user_stats(corpus: pd.DataFrame, klarname: bool = False) -> Dict[str, 
         rank = pd.DataFrame({
             "Kommentare": g.size(),
             "Märkte": g["markt"].nunique(),
-            "Foren": g["forum"].nunique(),
-            "Modelle": g["modell"].nunique(),
-            "Threads": g["datei"].nunique(),
+            "Quellen": g["quelle"].nunique(),
             "Märkte (Liste)": g["markt"].agg(lambda x: ", ".join(sorted(set(x)))),
-            "Modelle (Liste)": g["modell"].agg(lambda x: ", ".join(sorted(set(x)))),
+            "Quellen (Liste)": g["quelle"].agg(lambda x: ", ".join(sorted(set(x)))),
         }).sort_values("Kommentare", ascending=False)
         rank.insert(1, "Anteil an allen Kommentaren", (rank["Kommentare"] / len(named)).round(4))
         rank.index.name = "Username"
         out["Nutzer-Ranking"] = rank.reset_index()
-        # Nutzer, die in mehreren Märkten auftauchen, verzerren den Marktvergleich
         out["Markt-übergreifende Nutzer"] = out["Nutzer-Ranking"][
             out["Nutzer-Ranking"]["Märkte"] > 1].reset_index(drop=True)
-    # Ausfall je Datei: was wurde extrahiert, was ging verloren
     fx = corpus.groupby("datei").agg(
-        Markt=("markt", "first"), Forum=("forum", "first"), Modell=("modell", "first"),
+        Markt=("markt", "first"), Quelle=("forum", "first"), Bezug=("bezug", "first"),
+        Link=("url", "first"),
         Extrahiert=("kommentar_id", "size"),
         Analysierbar=("qualitaet", lambda x: int((x == "ok").sum())),
         Duplikate=("dupe_status", lambda x: int((x == "duplikat").sum())),
@@ -1814,6 +2128,74 @@ def build_user_stats(corpus: pd.DataFrame, klarname: bool = False) -> Dict[str, 
     fx["Ausgeschlossen"] = fx["Extrahiert"] - fx["Analysierbar"]
     out["je Datei"] = fx
     return out
+
+
+# ── Export für das Qual Coding Tool ─────────────────────────────────────────
+EXPORT_LONG_COLUMNS = ["Kommentar-ID", "Market", "Quelle", "Link", "Bezug", "Bezug (Datei)",
+                       "Themen", "Kabinenklasse", "Airline", "Username", "Datum", "Jahr",
+                       "Beitragsart", "Antwort auf", "Likes", "Aussage"]
+
+
+def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame] = None,
+                      klarname: bool = False, only_px: bool = True) -> pd.DataFrame:
+    """1 Zeile = 1 Kommentar mit allen Metadaten. Bezug = Kommentarebene (aus der
+    Vorsortierung), sonst Dateiebene."""
+    ok = corpus[corpus["qualitaet"] == "ok"].copy()
+    if presort is not None and len(presort):
+        ok = ok.merge(presort, on="kommentar_id", how="left")
+        if only_px:
+            ok = ok[ok["px_relevant"].fillna(True).astype(bool)]
+    else:
+        ok["themen"] = [[] for _ in range(len(ok))]
+        ok["bezug_kommentar"], ok["kabinenklasse"], ok["airline"] = "", "", ""
+    ok["themen"] = ok["themen"].apply(lambda x: x if isinstance(x, list) else [])
+    bez = ok["bezug_kommentar"].fillna("").replace("Unklar", "")
+    out = pd.DataFrame({
+        "Kommentar-ID": ok["kommentar_id"],
+        "Market": ok["markt"].replace("", "Unbekannt"),
+        "Quelle": ok["forum"].replace("", "Unbekannt"),
+        "Link": ok["url"],
+        "Bezug": bez.where(bez != "", ok["bezug"].replace("", "Unklar")),
+        "Bezug (Datei)": ok["bezug"],
+        "Themen": ok["themen"].apply(lambda x: " | ".join(x)),
+        "Kabinenklasse": ok["kabinenklasse"].fillna(""),
+        "Airline": ok["airline"].fillna(""),
+        "Username": (ok["autor"] if klarname else ok["autor_pseudonym"]).replace("", "(ohne Namen)"),
+        "Datum": ok["datum"].where(ok["datum"] != "", ok["datum_roh"]),
+        "Jahr": ok["jahr"],
+        "Beitragsart": ok["beitragsart"],
+        "Antwort auf": ok["antwort_auf"] if klarname else ok["antwort_auf_pseudonym"],
+        "Likes": ok["likes"],
+        "Aussage": ok["text"],
+    }).reset_index(drop=True)
+    out["_themen_liste"] = ok["themen"].values
+    return out
+
+
+def export_by_theme(long_df: pd.DataFrame, themes: List[str]) -> Dict[str, pd.DataFrame]:
+    """Ein Blatt/eine Datei je Thema. Ein Kommentar mit mehreren Themen steht in jedem
+    seiner Themen — die Spalte 'Themen' zeigt, wo er noch auftaucht."""
+    out = {}
+    for t in themes + ["Ohne Thema"]:
+        if t == "Ohne Thema":
+            sub = long_df[long_df["_themen_liste"].apply(len) == 0]
+        else:
+            sub = long_df[long_df["_themen_liste"].apply(lambda x: t in x)]
+        if len(sub):
+            out[t] = sub.drop(columns=["_themen_liste"]).reset_index(drop=True)
+    return out
+
+
+def to_wide_layout(long_df: pd.DataFrame) -> pd.DataFrame:
+    """Airbus | Boeing | Mixed nebeneinander. Achtung: Zeilen sind dann keine Datensätze mehr —
+    Markt und Nutzer gehen pro Zelle verloren. Deshalb mit Kurzkennung [ID · Markt] je Zelle."""
+    cols = {}
+    for b in BEZUG_VALUES + ["Unklar"]:
+        sub = long_df[long_df["Bezug"] == b]
+        cols[b] = [f"[{r['Kommentar-ID']} · {r['Market']}] {r['Aussage']}"
+                   for _, r in sub.iterrows()]
+    n = max([len(v) for v in cols.values()] + [0])
+    return pd.DataFrame({k: v + [""] * (n - len(v)) for k, v in cols.items() if v})
 
 
 def build_corpus(file_results: List[dict], salt: str,
@@ -1857,22 +2239,31 @@ def build_corpus(file_results: List[dict], salt: str,
                 seen[scope_key] = cid
 
             author = safe_str(c.get("author"))
+            reply_to = safe_str(c.get("reply_to"))
+            datum = parse_date_loose(c.get("date_raw"))
+            jahr, jahr_gen = estimate_year(datum, c.get("date_raw"), fr.get("abrufdatum"))
             rows.append({
                 "kommentar_id": cid,
                 "datei": fname,
                 "community": community,
                 "markt": safe_str(fr.get("markt")),
                 "forum": safe_str(fr.get("forum")),
-                "modell": safe_str(fr.get("modell")),
+                "bezug": safe_str(fr.get("bezug")),
                 "thread_nr": safe_str(fr.get("thread_nr")),
                 "plattform": safe_str(fr.get("plattform") or ex.get("platform")),
                 "thread_titel": safe_str(fr.get("thread_titel") or ex.get("thread_title")),
-                "url": safe_str(fr.get("url") or ex.get("url")),
+                "url": safe_str(c.get("url") or fr.get("url") or ex.get("url")),
                 "position": int(c.get("order", 0)) + 1,
+                "beitragsart": safe_str(c.get("role")) or "beitrag",
                 "autor": author,
                 "autor_pseudonym": pseudonymize(author, salt),
+                "antwort_auf": reply_to,
+                "antwort_auf_pseudonym": pseudonymize(reply_to, salt),
+                "likes": safe_str(c.get("likes")),
                 "datum_roh": safe_str(c.get("date_raw")),
-                "datum": parse_date_loose(c.get("date_raw")),
+                "datum": datum,
+                "jahr": jahr,
+                "jahr_genauigkeit": jahr_gen,
                 "sprache": detect_lang_simple(text),
                 "sprache_quelle": "erkannt",
                 "zeichen": len(text),
@@ -2677,7 +3068,7 @@ def explode_codes(corpus: pd.DataFrame, coded: pd.DataFrame,
         for sc in subs:
             rows.append({
                 "kommentar_id": r.kommentar_id, "datei": r.datei, "community": r.community,
-                "markt": r.markt, "forum": r.forum, "modell": r.modell,
+                "markt": r.markt, "forum": r.forum, "bezug": r.bezug,
                 "plattform": r.plattform, "thread_titel": r.thread_titel, "url": r.url,
                 "autor": r.autor, "autor_pseudonym": r.autor_pseudonym, "datum": r.datum,
                 "sprache": r.sprache, "obercode": s2o.get(sc.lower(), "Unzugeordnet"),
@@ -2687,7 +3078,7 @@ def explode_codes(corpus: pd.DataFrame, coded: pd.DataFrame,
                 "text": r.text,
             })
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=[
-        "kommentar_id", "datei", "community", "markt", "forum", "modell", "plattform",
+        "kommentar_id", "datei", "community", "markt", "forum", "bezug", "plattform",
         "thread_titel", "url", "autor", "autor_pseudonym", "datum", "sprache", "obercode", "subcode", "sentiment",
         "relevanz", "sprecherrolle", "text"])
 
@@ -2931,7 +3322,7 @@ def source_register(corpus: pd.DataFrame, file_results: List[dict]) -> pd.DataFr
             "community": safe_str(fr.get("community")),
             "markt": safe_str(fr.get("markt")),
             "forum": safe_str(fr.get("forum")),
-            "modell": safe_str(fr.get("modell")),
+            "bezug": safe_str(fr.get("bezug")),
             "plattform": safe_str(fr.get("plattform") or ex.get("platform")),
             "thread_titel": safe_str(fr.get("thread_titel") or ex.get("thread_title")),
             "url": safe_str(fr.get("url") or ex.get("url")),
@@ -2948,6 +3339,222 @@ def source_register(corpus: pd.DataFrame, file_results: List[dict]) -> pd.DataFr
             "extraktion_konfidenz": ex.get("confidence", 0.0),
             "warnungen": " | ".join(ex.get("warnings", []))[:600],
         })
+    return pd.DataFrame(rows)
+
+
+# ============================================================
+# THEMEN-VORSORTIERUNG (Funnel vor dem Qual Coding Tool)
+# ============================================================
+# Stufe 1: Ist der Beitrag überhaupt Passenger Experience?  (Spotter-Talk, Optik außen,
+#          Wirtschaftlichkeit, Off-Topic fliegen raus — aber nachvollziehbar, nicht still)
+# Stufe 2: Auf welches Flugzeug bezieht sich DIESER Beitrag? In einem "mixed"-Thread
+#          spricht ein Großteil der Beiträge nur über eines der beiden Modelle.
+# Stufe 3: Welche PX-Themen spricht er an (mehrere möglich)?
+# Dazu Kabinenklasse und Airline: viele PX-Merkmale (Sitz, IFE, Catering) entscheidet
+# die Airline, nicht der Hersteller — ohne diese Felder vergleicht man Äpfel mit Airlines.
+DEFAULT_PX_TAXONOMY = [
+    ("Sitzkomfort", "Sitzbreite, Sitzabstand/Beinfreiheit, Sitzanordnung (z. B. 3-3-3 vs. 3-4-3, "
+                    "2-4-2), Polsterung, Liegeposition, Flachbett"),
+    ("Raumgefühl & Kabinendesign", "Kabinenbreite, Deckenhöhe, Gänge, Gepäckfächer, Optik und "
+                                   "Atmosphäre der Kabine, Enge vs. Großzügigkeit"),
+    ("Kabinenluft & Wohlbefinden", "Luftfeuchtigkeit, Kabinendruck/Kabinenhöhe, Luftqualität, "
+                                   "Temperatur, Jetlag, Müdigkeit, Kopfschmerzen, trockene Augen/Nase"),
+    ("Lärm & Ruhe", "Triebwerks- und Kabinenlärm, Lautstärke, Ruhe an Bord"),
+    ("Fenster & Licht", "Fenstergröße, dimmbare/elektrochrome Fenster vs. Rollos, Kabinenbeleuchtung, "
+                        "Mood Lighting, Dunkelheit zum Schlafen"),
+    ("Waschräume", "Anzahl, Größe, Sauberkeit, Wartezeiten der Toiletten"),
+    ("Unterhaltung & Konnektivität", "Bildschirme, Bordunterhaltung, WLAN, Strom/USB"),
+    ("Service, Catering & Crew", "Essen, Getränke, Crew, Amenity Kits, Bettwäsche, Service-Abläufe"),
+    ("Flugruhe & Sicherheitsgefühl", "Turbulenzen, ruhiges Fluggefühl, Sicherheitsempfinden, "
+                                     "Vertrauen in Hersteller/Qualität"),
+    ("Gesamtpräferenz", "Reines Votum für ein Modell ohne konkrete PX-Begründung "
+                        "('787 all the way', 'A350 is better')"),
+]
+PRESORT_BEZUG = ["Airbus", "Boeing", "Mixed", "Unklar"]
+PRESORT_KLASSEN = ["Economy", "Premium Economy", "Business", "First", "Unklar"]
+PRESORT_BATCH = 15
+
+SYSTEM_PRESORT = (
+    "You pre-sort online comments for a qualitative passenger-experience study comparing the "
+    "Airbus A350 and the Boeing 787 Dreamliner. You classify, you never rewrite or summarise. "
+    "You only use what the comment says (plus the given thread context). "
+    "Return valid JSON only, no markdown fences, no preamble."
+)
+
+
+def build_presort_prompt(items: List[dict], taxonomy: List[Tuple[str, str]],
+                         thread_title: str, file_bezug: str) -> str:
+    themes = "\n".join(f'- "{n}": {d}' for n, d in taxonomy)
+    lines = []
+    for it in items:
+        ctx = f' [reply to {it["reply_to"]}: "{it["parent"][:220]}"]' if it.get("parent") else \
+              (f" [reply to {it['reply_to']}]" if it.get("reply_to") else "")
+        lines.append(f'{it["id"]}.{ctx} {it["text"][:1800]}')
+    return f"""THREAD: "{thread_title}"
+THE THREAD/VIDEO AS A WHOLE IS ABOUT: {file_bezug or "unknown"}
+
+For EVERY comment below return one object:
+- "id": the number of the comment
+- "px": true if the comment says anything about the passenger experience on board
+  (seats, cabin, air, noise, windows, lavatories, IFE, service, ride, felt safety, or a plain
+  preference vote for one of the two aircraft). false for spotting/exterior looks, engineering,
+  economics, airline business, jokes, greetings, off-topic.
+- "bezug": which aircraft THIS comment refers to:
+  "Airbus" (A350 only), "Boeing" (787/Dreamliner only), "Mixed" (compares or mentions both),
+  "Unklar" (no specific aircraft). For replies, use the reply context. If the comment clearly
+  continues the thread topic without naming a type, use the thread's aircraft.
+- "themen": list of matching theme names, EXACTLY as written below (0 to 4). Only themes the
+  comment actually addresses. Empty list if px is false.
+- "klasse": cabin class mentioned: "Economy", "Premium Economy", "Business", "First" or "Unklar".
+- "airline": airline the experience refers to, as named in the comment ("" if none).
+
+THEMES:
+{themes}
+
+COMMENTS:
+{chr(10).join(lines)}
+
+Answer as JSON: {{"items": [{{"id": 1, "px": true, "bezug": "Airbus", "themen": ["..."], "klasse": "Economy", "airline": ""}}]}}"""
+
+
+def _parse_presort(txt: str, local_ids: List[int], theme_names: List[str],
+                   log: RunLog, bezug_ctx: str) -> Dict[int, dict]:
+    lut = {n.lower(): n for n in theme_names}
+    lut.update({_norm_code(n): n for n in theme_names})
+    out = {}
+    for o in _extract_result_list(parse_json_loose(txt)):
+        lid = _coerce_int_id(o.get("id"))
+        if lid not in local_ids:
+            continue
+        themen, unknown = [], []
+        for t in (o.get("themen") or o.get("themes") or []):
+            name = lut.get(safe_str(t).lower()) or lut.get(_norm_code(safe_str(t)))
+            (themen if name else unknown).append(name or safe_str(t))
+        if unknown:
+            log.add("Vorsortierung", "HALLUZINATION",
+                    f"Unbekannte Themen verworfen: {', '.join(unknown)[:200]}", bezug_ctx)
+        bez = safe_str(o.get("bezug")).capitalize()
+        bez = bez if bez in PRESORT_BEZUG else "Unklar"
+        kl = next((k for k in PRESORT_KLASSEN if k.lower() == safe_str(o.get("klasse")).lower()),
+                  "Unklar")
+        px = o.get("px")
+        px = px if isinstance(px, bool) else safe_str(px).lower() in ("true", "1", "yes", "ja")
+        out[lid] = {"px_relevant": bool(px), "bezug_kommentar": bez,
+                    "themen": list(dict.fromkeys(themen)) if px else [],
+                    "kabinenklasse": kl, "airline": safe_str(o.get("airline"))[:60]}
+    return out
+
+
+def presort_comments(corpus: pd.DataFrame, taxonomy: List[Tuple[str, str]], cfg: dict,
+                     log: RunLog, workers: int = MAX_WORKERS_DEFAULT, use_cache: bool = True,
+                     progress: Callable = None) -> pd.DataFrame:
+    """Vorsortierung je Datei in Batches (gemeinsamer Thread-Kontext), mit Antwort-Kontext.
+    Mechanik wie die Kodierung: abgeschnittene Batches werden halbiert, Fehlende einzeln
+    nachgeholt; was dann noch fehlt, wird als NICHT_KLASSIFIZIERT geführt — nie still."""
+    cols = ["kommentar_id", "px_relevant", "bezug_kommentar", "themen", "kabinenklasse",
+            "airline", "status"]
+    work = corpus[corpus["qualitaet"] == "ok"]
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+    theme_names = [n for n, _ in taxonomy]
+    full = corpus.set_index("kommentar_id")
+
+    def parent_text(row) -> str:
+        if not row["antwort_auf"]:
+            return ""
+        prev = full[(full["datei"] == row["datei"]) & (full["autor"] == row["antwort_auf"])
+                    & (full["position"] < row["position"])]
+        return safe_str(prev.iloc[-1]["text"]) if len(prev) else ""
+
+    def run_chunk(rows: List[dict], ctx: dict, depth: int = 0) -> Dict[str, dict]:
+        if not rows:
+            return {}
+        items = [{"id": i + 1, "text": r["text"], "reply_to": r["antwort_auf"],
+                  "parent": r["parent"]} for i, r in enumerate(rows)]
+        local_ids = [it["id"] for it in items]
+        bezug_ctx = f"{rows[0]['kommentar_id']}…{rows[-1]['kommentar_id']} ({len(rows)})"
+        prompt = build_presort_prompt(items, taxonomy, ctx["titel"], ctx["bezug"])
+
+        def _valid(t):
+            return len(_extract_result_list(parse_json_loose(t))) >= max(1, len(items) // 2)
+
+        try:
+            txt, tok, cost, finish, cached = call_llm_cached(
+                prompt, SYSTEM_PRESORT, max_tokens=min(300 + 90 * len(items), 4000),
+                temperature=0.0, llm_cfg=cfg, validate=_valid, use_cache=use_cache)
+            log.account(tok, cost, cached)
+        except Exception as e:
+            log.add("Vorsortierung", "API_ERROR", str(e)[:400], bezug_ctx)
+            return {}
+        if finish == "length":
+            if len(rows) > 1 and depth < 3:
+                mid = len(rows) // 2
+                res = run_chunk(rows[:mid], ctx, depth + 1)
+                res.update(run_chunk(rows[mid:], ctx, depth + 1))
+                return res
+            log.add("Vorsortierung", "TRUNCATED", "Antwort abgeschnitten (Einzelcall)", bezug_ctx)
+            return {}
+        parsed = _parse_presort(txt, local_ids, theme_names, log, bezug_ctx)
+        return {rows[lid - 1]["kommentar_id"]: rec for lid, rec in parsed.items()}
+
+    jobs = []
+    for datei, g in work.groupby("datei", sort=False):
+        g = g.sort_values("position")
+        ctx = {"titel": safe_str(g["thread_titel"].iloc[0]), "bezug": safe_str(g["bezug"].iloc[0])}
+        rows = [dict(r, parent=parent_text(r)) for _, r in g.iterrows()]
+        for i in range(0, len(rows), PRESORT_BATCH):
+            jobs.append((rows[i:i + PRESORT_BATCH], ctx))
+
+    results: Dict[str, dict] = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = [pool.submit(run_chunk, rows, ctx) for rows, ctx in jobs]
+        for fut in as_completed(futs):
+            try:
+                results.update(fut.result())
+            except Exception as e:
+                log.add("Vorsortierung", "API_ERROR", str(e)[:400])
+            done += 1
+            if progress:
+                progress(done, len(jobs), f"Vorsortierung: {done}/{len(jobs)} Pakete")
+
+    # Reparatur: Fehlende einzeln nachholen
+    by_id = {r["kommentar_id"]: (r, {"titel": safe_str(r["thread_titel"]),
+                                     "bezug": safe_str(r["bezug"])})
+             for _, r in work.iterrows()}
+    missing = [cid for cid in work["kommentar_id"] if cid not in results]
+    for cid in missing:
+        r, ctx = by_id[cid]
+        results.update(run_chunk([dict(r, parent=parent_text(r))], ctx))
+
+    rows = []
+    for cid in work["kommentar_id"]:
+        rec = results.get(cid)
+        if rec:
+            rows.append(dict(rec, kommentar_id=cid, status="ok"))
+        else:
+            log.add("Vorsortierung", "NICHT_KLASSIFIZIERT", "Auch einzeln keine gültige Antwort", cid)
+            rows.append({"kommentar_id": cid, "px_relevant": True, "bezug_kommentar": "Unklar",
+                         "themen": [], "kabinenklasse": "Unklar", "airline": "",
+                         "status": "NICHT_KLASSIFIZIERT"})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def presort_overview(corpus: pd.DataFrame, presort: pd.DataFrame,
+                     theme_names: List[str]) -> pd.DataFrame:
+    """Thema × Bezug mit Kommentar- und Nutzerzahlen — der Trichter auf einen Blick."""
+    ok = corpus[corpus["qualitaet"] == "ok"].merge(presort, on="kommentar_id")
+    ok = ok[ok["px_relevant"]]
+    ex = ok.explode("themen")
+    ex["themen"] = ex["themen"].fillna("Ohne Thema")
+    rows = []
+    for t in theme_names + ["Ohne Thema"]:
+        g = ex[ex["themen"] == t]
+        row = {"Thema": t, "Kommentare": int(g["kommentar_id"].nunique()),
+               "Nutzer": int(g.loc[g["autor"] != "", "autor"].nunique())}
+        for b in PRESORT_BEZUG:
+            row[b] = int(g.loc[g["bezug_kommentar"] == b, "kommentar_id"].nunique())
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -4464,6 +5071,7 @@ SS.setdefault("extractions", {})    # name -> extraction dict
 SS.setdefault("corpus", None)
 SS.setdefault("stats", {})
 SS.setdefault("results", None)
+SS.setdefault("presort", None)
 SS.setdefault("salt", hashlib.sha256(str(time.time()).encode()).hexdigest()[:16])
 
 if not HAS_BS4:
@@ -4519,13 +5127,15 @@ if fixed_salt:
 # ============================================================
 # SCHRITT 1 — Dateien
 # ============================================================
-step_header(1, "Communities hochladen", "Ein HTML-/MHTML-Export je Diskussion. Drag & Drop.",
-            done=bool(SS["files"]))
-st.caption("Dateinamen-Schema: **Markt_Forum_Flugzeugmodell_Nummer.mhtml** "
-           "(z. B. `India_exampleA_A320_03.mhtml`). Markt, Forum und Modell werden daraus "
-           "übernommen und lassen sich im Datei-Check korrigieren.")
+step_header(1, "Quellen hochladen", "MHTML/HTML-Seiten oder CSV/Excel-Kommentarexporte. "
+                                     "Drag & Drop.", done=bool(SS["files"]))
+st.caption("Dateinamen-Schema: **Markt_Quelle_Bezug_Nummer** — Bezug = airbus, boeing oder "
+           "mixed, Nummer optional (z. B. `USA_One_Mile_at_a_Time_Forum_mixed.mhtml`, "
+           "`UK_FlyerTalk_Forums_mixed_2.mhtml`, `Japan_Reddit_boeing_1.csv`). Markt, Quelle und "
+           "Bezug werden daraus übernommen und lassen sich im Datei-Check korrigieren.")
 
-uploads = st.file_uploader("HTML-/MHTML-Dateien", type=["html", "htm", "mhtml", "mht", "txt"],
+uploads = st.file_uploader("Dateien", type=["html", "htm", "mhtml", "mht", "txt", "csv",
+                                            "xlsx", "xls"],
                            accept_multiple_files=True, label_visibility="collapsed")
 
 with st.expander("🔗 Stattdessen (oder zusätzlich) URLs abrufen"):
@@ -4606,22 +5216,28 @@ if uploads:
         if up.name in SS["files"]:
             continue
         raw = up.read()
-        text, dmeta, enc, warn = load_document(raw, up.name)
-        SS["files"][up.name] = {"html": text, "encoding": enc, "warn": warn}
+        if up.name.lower().endswith((".csv", ".xlsx", ".xls")):
+            recs, _mapping, warn = read_table_comments(raw, up.name)
+            text, dmeta, enc = "", {}, "tabelle"
+            SS["files"][up.name] = {"html": "", "encoding": enc, "warn": warn,
+                                    "table_records": recs}
+        else:
+            text, dmeta, enc, warn = load_document(raw, up.name)
+            SS["files"][up.name] = {"html": text, "encoding": enc, "warn": warn}
         # MHTML liefert Quell-URL, Seitentitel und Abrufdatum frei Haus —
         # genau die Felder, die das Quellenregister sonst per Hand braucht.
         abruf = parse_rfc_date(dmeta.get("abrufdatum_roh", "")) or \
             datetime.now().strftime("%Y-%m-%d")
         fm = parse_filename_meta(up.name)
         SS["file_meta"].setdefault(up.name, {
-            "community": (fm["forum"] if fm["schema_ok"] else
-                          re.sub(r"\.(html?|mhtml|mht|txt)$", "", up.name, flags=re.I))[:60],
-            "markt": fm["markt"], "forum": fm["forum"], "modell": fm["modell"],
+            "community": (fm["forum"] or re.sub(FILE_EXT_RE, "", up.name, flags=re.I))[:60],
+            "markt": fm["markt"], "forum": fm["forum"], "bezug": fm["bezug"],
             "thread_nr": fm["thread_nr"], "schema_ok": fm["schema_ok"],
             "plattform": "", "thread_titel": safe_str(dmeta.get("thread_titel")),
             "url": safe_str(dmeta.get("url")),
             "abrufdatum": abruf,
-            "quelle": "MHTML/HTML manuell" if enc == "mhtml" else "HTML manuell",
+            "quelle": {"mhtml": "MHTML/HTML manuell", "tabelle": "CSV/Excel-Export"}.get(
+                enc, "HTML manuell"),
             "archiv": "",
             "strategie": "auto", "selector": "",
         })
@@ -4648,9 +5264,12 @@ with c1:
         prog = st.progress(0.0)
         for i, (name, f) in enumerate(SS["files"].items(), 1):
             meta = SS["file_meta"][name]
-            SS["extractions"][name] = extract_comments(
-                f["html"], strategy=meta.get("strategie", "auto"),
-                custom_selector=meta.get("selector", ""))
+            if "table_records" in f:
+                SS["extractions"][name] = table_extraction(f["table_records"], f["warn"])
+            else:
+                SS["extractions"][name] = extract_comments(
+                    f["html"], strategy=meta.get("strategie", "auto"),
+                    custom_selector=meta.get("selector", ""))
             prog.progress(i / len(SS["files"]))
         prog.empty()
         SS["corpus"] = None
@@ -4681,7 +5300,7 @@ for name, f in SS["files"].items():
         status = "PRUEFEN"
     elif n < 3:
         status = "sehr wenig"
-    shell, shell_reasons = detect_js_shell(f["html"], n)
+    shell, shell_reasons = (False, []) if "table_records" in f else detect_js_shell(f["html"], n)
     if shell and safe_str(m.get("quelle")).startswith("URL"):
         status = "JS-HUELLE"
     pf_rows.append({
@@ -4693,8 +5312,9 @@ for name, f in SS["files"].items():
         "Ø Zeichen": int(sum(lens) / len(lens)) if lens else 0,
         "Max Zeichen": max(lens) if lens else 0,
         "Markt": m.get("markt", ""),
-        "Forum": m.get("forum", ""),
-        "Modell": m.get("modell", ""),
+        "Quelle": m.get("forum", ""),
+        "Bezug": m.get("bezug", ""),
+        "Von Seite angegeben": ex.get("angegebene_gesamtzahl") or None,
         "Community": m["community"],
         "Thread-Titel": m["thread_titel"] or ex.get("thread_title", ""),
         "URL": m["url"] or ex.get("url", ""),
@@ -4719,24 +5339,35 @@ if n_bad:
 else:
     st.success(f"Alle {len(pf_df)} Dateien sauber extrahiert.")
 
-_no_schema = pf_df[(pf_df["Markt"] == "") | (pf_df["Modell"] == "")]["Datei"].tolist()
+_no_schema = pf_df[(pf_df["Markt"] == "") | (~pf_df["Bezug"].isin(BEZUG_VALUES))]["Datei"].tolist()
 if _no_schema:
     st.warning(f"**{len(_no_schema)} Datei(en) folgen nicht dem Schema "
-               f"Markt_Forum_Modell_Nummer** — Markt/Modell bitte in der Tabelle nachtragen, "
-               f"sonst landen sie im Export unter „Unbekannt“: " + ", ".join(_no_schema[:8])
+               f"Markt_Quelle_Bezug_Nummer** (Bezug = airbus/boeing/mixed) — Markt/Bezug bitte "
+               f"in der Tabelle nachtragen: " + ", ".join(_no_schema[:8])
                + (" …" if len(_no_schema) > 8 else ""))
+# Wie viel der Diskussion ist überhaupt im Material? (YouTube zeigt z. B. "10.253 Kommentare")
+_cov = [(r["Datei"], r["Kommentare"], int(r["Von Seite angegeben"])) for _, r in pf_df.iterrows()
+        if pd.notna(r["Von Seite angegeben"]) and r["Von Seite angegeben"]
+        and r["Kommentare"] < 0.5 * float(r["Von Seite angegeben"])]
+if _cov:
+    st.warning("**Nur ein Teil der Diskussion gespeichert:** " + "; ".join(
+        f"{d}: {n} von {t:,} Kommentaren ({n / t:.1%})".replace(",", ".") for d, n, t in _cov)
+        + ". Die Seite zeigt nur, was vor dem Speichern geladen war — bei YouTube/Reddit "
+          "sind das meist die 'Top-Kommentare', also eine Auswahl der Plattform, keine "
+          "Stichprobe. Im Bericht als Einschränkung nennen oder per CSV-Export vollständig holen.")
 # Tippfehler im Dateinamen ("Inida") erzeugen stillschweigend einen eigenen Markt
 st.caption("Erkannte Märkte: " + (", ".join(
     f"{k} ({v})" for k, v in pf_df["Markt"].replace("", "—").value_counts().items()))
-    + " · Modelle: " + (", ".join(
-    f"{k} ({v})" for k, v in pf_df["Modell"].replace("", "—").value_counts().items()))
+    + " · Bezug: " + (", ".join(
+    f"{k} ({v})" for k, v in pf_df["Bezug"].replace("", "—").value_counts().items()))
     + " — Schreibvarianten hier prüfen, jede Variante zählt als eigene Gruppe.")
 
 edited = st.data_editor(
     pf_df, use_container_width=True, hide_index=True, key="pf_editor",
     disabled=["Datei", "Status", "Kommentare", "Herkunft", "Konfidenz", "Strategie",
-              "Plattform", "Ø Zeichen", "Max Zeichen", "Warnungen"],
+              "Plattform", "Ø Zeichen", "Max Zeichen", "Warnungen", "Von Seite angegeben"],
     column_config={
+        "Bezug": st.column_config.SelectboxColumn(options=BEZUG_VALUES),
         "Community": st.column_config.TextColumn(help="Gruppierungsebene für 'N pro Community'"),
         "URL": st.column_config.TextColumn(width="medium"),
     })
@@ -4745,8 +5376,8 @@ for _, r in edited.iterrows():
     if m:
         m["community"] = safe_str(r["Community"]) or "Unbekannt"
         m["markt"] = safe_str(r["Markt"])
-        m["forum"] = safe_str(r["Forum"])
-        m["modell"] = safe_str(r["Modell"])
+        m["forum"] = safe_str(r["Quelle"])
+        m["bezug"] = safe_str(r["Bezug"])
         m["thread_titel"] = safe_str(r["Thread-Titel"])
         m["url"] = safe_str(r["URL"])
         m["abrufdatum"] = safe_str(r["Abrufdatum"])
@@ -4756,16 +5387,19 @@ with st.expander("🔧 Einzelne Datei nachbessern (Strategie / CSS-Selektor / Vo
     ex = SS["extractions"].get(pick, {})
     a, b = st.columns([1, 2])
     with a:
-        strat = st.selectbox("Strategie", ["auto", "jsonld", "microdata", "platform",
-                                           "selector", "repeat", "paragraphs"],
-                             index=["auto", "jsonld", "microdata", "platform", "selector",
-                                    "repeat", "paragraphs"].index(
+        strat = st.selectbox("Strategie", ["auto", "structured", "jsonld", "microdata",
+                                           "platform", "selector", "repeat", "paragraphs"],
+                             index=["auto", "structured", "jsonld", "microdata", "platform",
+                                    "selector", "repeat", "paragraphs"].index(
                                  SS["file_meta"][pick].get("strategie", "auto")))
     with b:
         sel = st.text_input("CSS-Selektor (bei Strategie 'selector')",
                             value=SS["file_meta"][pick].get("selector", ""),
                             placeholder="z. B. div.comment-body, article.post")
-    if st.button("Diese Datei neu extrahieren"):
+    if "table_records" in SS["files"][pick]:
+        st.caption("Tabellen-Import — Spaltenzuordnung siehe Warnungen. Strategie/Selektor "
+                   "greifen hier nicht.")
+    elif st.button("Diese Datei neu extrahieren"):
         SS["file_meta"][pick]["strategie"] = strat
         SS["file_meta"][pick]["selector"] = sel
         SS["extractions"][pick] = extract_comments(SS["files"][pick]["html"],
@@ -4836,7 +5470,7 @@ if st.button("Korpus erzeugen", type="primary"):
         ex = SS["extractions"].get(name, {})
         file_results.append({"name": name, "community": m["community"],
                              "markt": m.get("markt", ""), "forum": m.get("forum", ""),
-                             "modell": m.get("modell", ""), "thread_nr": m.get("thread_nr", ""),
+                             "bezug": m.get("bezug", ""), "thread_nr": m.get("thread_nr", ""),
                              "plattform": m["plattform"] or ex.get("platform", ""),
                              "thread_titel": m["thread_titel"] or ex.get("thread_title", ""),
                              "url": m["url"] or ex.get("url", ""),
@@ -4846,6 +5480,7 @@ if st.button("Korpus erzeugen", type="primary"):
     corpus, stats = build_corpus(file_results, SS["salt"], excl,
                                  "global" if dedupe_scope == "global" else "file")
     SS["corpus"], SS["stats"] = corpus, stats
+    SS["presort"], SS["presort_log"] = None, None   # neuer Korpus = neue IDs
     SS["file_results"] = file_results
     SS["results"] = None
     st.rerun()
@@ -4890,54 +5525,15 @@ with st.expander("📋 Korpus ansehen / Ausschlüsse prüfen"):
             use_container_width=True, hide_index=True)
 
 
-sub_step("Export für das Qual Coding Tool",
-         "Spalten Market · Forum · Model · Username · Aussage — ohne LLM, direkt aus dem Korpus.")
-ce1, ce2 = st.columns([1.2, 1])
-ce_mode = ce1.radio("Umfang", ["Gesamtdokument", "Pro Markt (eine Datei je Markt)"],
-                    horizontal=True, key="ce_mode")
-ce_klar = ce2.radio("Username", ["Pseudonym", "Klarname"], horizontal=True, key="ce_klar",
-                    help="Pseudonyme reichen für 'wer schreibt wie viel'. Klarnamen nur, "
-                         "wenn die Weitergabe datenschutzrechtlich geklärt ist.") == "Klarname"
-_ce_df = coding_export_frame(corpus, klarname=ce_klar)
-_stamp = datetime.now().strftime("%Y%m%d")
-_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_str(p_name) or "netnography")[:40]
-if _ce_df.empty:
-    st.warning("Keine analysierbaren Kommentare für den Export.")
-elif ce_mode == "Gesamtdokument":
-    st.download_button(f"Gesamtdokument herunterladen ({len(_ce_df)} Aussagen)",
-                       frames_to_xlsx({"Aussagen": _ce_df}),
-                       file_name=f"{_proj}_coding_gesamt_{_stamp}.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                       type="primary")
-else:
-    import zipfile
-    _markets = sorted(_ce_df["Market"].unique())
-    _zbuf = io.BytesIO()
-    _files = {}
-    for mk in _markets:
-        _mk_safe = re.sub(r"[^A-Za-z0-9_-]+", "_", mk)[:40] or "Unbekannt"
-        _files[mk] = (f"{_proj}_coding_{_mk_safe}_{_stamp}.xlsx",
-                      frames_to_xlsx({"Aussagen": _ce_df[_ce_df["Market"] == mk]
-                                      .reset_index(drop=True)}))
-    with zipfile.ZipFile(_zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fn, data in _files.values():
-            zf.writestr(fn, data)
-    st.download_button(f"Alle {len(_markets)} Märkte als ZIP", _zbuf.getvalue(),
-                       file_name=f"{_proj}_coding_pro_markt_{_stamp}.zip",
-                       mime="application/zip", type="primary")
-    _cols = st.columns(min(4, len(_markets)))
-    for i, mk in enumerate(_markets):
-        fn, data = _files[mk]
-        _cols[i % len(_cols)].download_button(
-            f"{mk} ({int((_ce_df['Market'] == mk).sum())})", data, file_name=fn,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=f"ce_dl_{i}")
-with st.expander("Vorschau Coding-Export"):
-    st.dataframe(_ce_df.head(50), use_container_width=True, hide_index=True)
-
 sub_step("Nutzer-Statistik",
-         "Wie viele Kommentare stammen von wie vielen Nutzern — gesamt, je Markt, Forum und Modell.")
-_us = build_user_stats(corpus, klarname=ce_klar)
+         "Wie viele Kommentare stammen von wie vielen Nutzern — gesamt, je Markt, Quelle, Bezug.")
+ce_klar = st.radio("Username in Statistik und Export", ["Pseudonym", "Klarname"], horizontal=True,
+                   key="ce_klar",
+                   help="Pseudonyme reichen für 'wer schreibt wie viel'. Klarnamen nur, wenn die "
+                        "Weitergabe datenschutzrechtlich geklärt ist. Für stabile Pseudonyme über "
+                        "mehrere Sitzungen in der Sidebar einen festen Salt setzen.") == "Klarname"
+_presort = SS.get("presort")
+_us = build_user_stats(corpus, klarname=ce_klar, presort=_presort)
 _g = _us["Gesamt"].iloc[0] if len(_us["Gesamt"]) else None
 if _g is not None:
     u1, u2, u3, u4 = st.columns(4)
@@ -4945,21 +5541,164 @@ if _g is not None:
     u2.metric("Nutzer", f"{int(_g['Nutzer']):,}".replace(",", "."))
     u3.metric("Ø Kommentare je Nutzer", _g["Ø Kommentare je Nutzer"])
     u4.metric("Nutzer mit nur 1 Kommentar", int(_g["Nutzer mit 1 Kommentar"]))
-_tabs = st.tabs(["je Markt", "je Forum", "je Modell", "Markt × Forum × Modell",
-                 "Nutzer-Ranking", "je Datei"])
-for _t, _k in zip(_tabs, ["je Markt", "je Forum", "je Modell", "je Markt-Forum-Modell",
-                          "Nutzer-Ranking", "je Datei"]):
+_tab_keys = [k for k in ["je Markt", "je Quelle", "je Bezug", "je Markt-Quelle-Bezug", "je Thema",
+                         "je Thema und Markt", "Nutzer-Ranking", "je Datei"] if k in _us]
+for _t, _k in zip(st.tabs(_tab_keys), _tab_keys):
     with _t:
-        if _k in _us:
-            st.dataframe(_us[_k].head(500), use_container_width=True, hide_index=True)
-        else:
-            st.caption("Keine Nutzernamen erkannt.")
+        st.dataframe(_us[_k].head(500), use_container_width=True, hide_index=True)
 if "Markt-übergreifende Nutzer" in _us and len(_us["Markt-übergreifende Nutzer"]):
     st.info(f"{len(_us['Markt-übergreifende Nutzer'])} Nutzer schreiben in mehr als einem "
             f"Markt. Beim Marktvergleich mitdenken: Dieselbe Stimme zählt dann in beiden.")
+_stamp = datetime.now().strftime("%Y%m%d")
+_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_str(p_name) or "netnography")[:40]
 st.download_button("Nutzer-Statistik als Excel", frames_to_xlsx(_us),
                    file_name=f"{_proj}_nutzerstatistik_{_stamp}.xlsx",
                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+# ── Vorsortierung ───────────────────────────────────────────────────────────
+sub_step("Themen-Vorsortierung (Funnel)",
+         "KI sortiert vor: PX-relevant? Bezug je Kommentar? Welche Themen? Kodiert wird danach "
+         "im Qual Coding Tool — je Thema.")
+SS.setdefault("px_taxonomy", pd.DataFrame(DEFAULT_PX_TAXONOMY, columns=["Thema", "Beschreibung"]))
+with st.expander("Themen-Raster bearbeiten (vor dem Lauf festlegen)", expanded=_presort is None):
+    st.caption("Das Raster ist der Trichter, nicht das Codebuch: grob genug, dass jedes Thema "
+               "genug Material bekommt, fein genug, dass die Kodierung danach in die Tiefe geht. "
+               "Die Beschreibung steuert die Zuordnung — konkrete Beispiele helfen der KI am meisten.")
+    _tax_df = st.data_editor(SS["px_taxonomy"], num_rows="dynamic", use_container_width=True,
+                             hide_index=True, key="px_tax_editor")
+_taxonomy = [(safe_str(r["Thema"]), safe_str(r["Beschreibung"])) for _, r in _tax_df.iterrows()
+             if safe_str(r["Thema"])]
+_n_ok = int((corpus["qualitaet"] == "ok").sum())
+_n_jobs = sum(math.ceil(n / PRESORT_BATCH) for n in
+              corpus[corpus["qualitaet"] == "ok"].groupby("datei").size())
+_cfg_ps = resolve_llm_cfg()
+_est = _n_jobs * estimate_cost_eur(_cfg_ps, 1500 + 120 * PRESORT_BATCH,
+                                   _reasoning_budget(90 * PRESORT_BATCH, _cfg_ps.get("reasoning_effort"))
+                                   if is_reasoning_model(_cfg_ps) else 90 * PRESORT_BATCH)
+pc1, pc2 = st.columns([1, 2])
+if pc1.button("Vorsortierung starten", type="primary", disabled=not _taxonomy or not _n_ok):
+    if not _cfg_ps.get("api_key"):
+        st.error("Kein API-Key gefunden.")
+    else:
+        SS["px_taxonomy"] = _tax_df
+        _plog = RunLog()
+        _bar, _st = st.progress(0.0), st.empty()
+        SS["presort"] = presort_comments(
+            corpus, _taxonomy, _cfg_ps, _plog, use_cache=use_cache,
+            progress=lambda a, b, m: (_bar.progress(a / max(1, b)), _st.info(m)))
+        SS["presort_log"], SS["presort_taxonomy"] = _plog, _taxonomy
+        st.rerun()
+pc2.caption(f"{_n_ok} Beiträge in {_n_jobs} Paketen (je Quelle gebündelt, damit der "
+            f"Thread-Kontext mitläuft) · grob ~{_est:.2f} € ohne Cache-Treffer.")
+
+if _presort is not None:
+    _plog = SS.get("presort_log")
+    _tnames = [t for t, _ in SS.get("presort_taxonomy", _taxonomy)]
+    if [t for t, _ in _taxonomy] != _tnames:
+        st.warning("Das Themen-Raster wurde nach dem Lauf geändert — Vorsortierung neu starten, "
+                   "sonst passt der Export nicht zum Raster.")
+    _px = _presort[_presort["px_relevant"]]
+    v1, v2, v3, v4 = st.columns(4)
+    v1.metric("PX-relevant", f"{len(_px)} von {len(_presort)}")
+    v2.metric("Bezug je Kommentar geklärt",
+              int((_presort["bezug_kommentar"] != "Unklar").sum()))
+    v3.metric("Ohne Thema (PX)", int((_px["themen"].apply(len) == 0).sum()))
+    v4.metric("Nicht klassifiziert", int((_presort["status"] != "ok").sum()))
+    st.dataframe(presort_overview(corpus, _presort, _tnames), use_container_width=True,
+                 hide_index=True)
+    # Wechsel des Bezugs gegenüber der Datei sichtbar machen — das ist der Mehrwert
+    _mm = corpus.merge(_presort, on="kommentar_id")
+    _mix = _mm[_mm["bezug"] == "Mixed"]
+    if len(_mix):
+        st.caption("In den 'mixed'-Quellen bezieht sich ein Beitrag auf: " + ", ".join(
+            f"{k} {v}" for k, v in _mix["bezug_kommentar"].value_counts().items())
+            + " — deshalb wird der Bezug pro Kommentar bestimmt, nicht pro Datei.")
+    with st.expander("Stichprobe prüfen (Pflicht vor dem Export)"):
+        _smp = _mm.sample(min(25, len(_mm)), random_state=1) if len(_mm) else _mm
+        st.dataframe(pd.DataFrame({
+            "ID": _smp["kommentar_id"], "PX": _smp["px_relevant"],
+            "Bezug": _smp["bezug_kommentar"], "Themen": _smp["themen"].apply(" | ".join),
+            "Klasse": _smp["kabinenklasse"], "Airline": _smp["airline"],
+            "Text": _smp["text"].str[:300]}), use_container_width=True, hide_index=True)
+    with st.expander("Ausgefilterte Beiträge (nicht PX)"):
+        _nopx = _mm[~_mm["px_relevant"]]
+        st.dataframe(_nopx[["kommentar_id", "markt", "forum", "text"]].head(300),
+                     use_container_width=True, hide_index=True)
+    if _plog is not None and _plog.events:
+        with st.expander(f"Fail-Loud-Log Vorsortierung ({len(_plog.events)})"):
+            st.dataframe(_plog.to_df(), use_container_width=True, hide_index=True)
+
+# ── Export ──────────────────────────────────────────────────────────────────
+sub_step("Export für das Qual Coding Tool",
+         "Ein Kommentar je Zeile mit Markt, Quelle, Link, Bezug, Thema, Nutzer — "
+         "je Thema eine Datei, damit die Kodierung in die Tiefe geht.")
+ex1, ex2, ex3 = st.columns([1.3, 1.3, 1])
+_split_opts = (["Je Thema (eine Datei pro Thema)"] if _presort is not None else []) + \
+              ["Gesamtdokument", "Je Markt (eine Datei pro Markt)"]
+ce_split = ex1.radio("Aufteilung", _split_opts, key="ce_split")
+ce_layout = ex2.radio("Layout", ["Lang: 1 Kommentar = 1 Zeile (empfohlen)",
+                                 "Breit: Spalten Airbus | Boeing | Mixed"], key="ce_layout",
+                      help="Breit lässt sich lesen, aber nicht auswerten: eine Zeile enthält "
+                           "dann drei fremde Kommentare, Markt und Nutzer hängen nicht mehr an "
+                           "der Zelle. Das Coding Tool kann jede Spalte einzeln kodieren — dann "
+                           "aber mit drei verschiedenen Codebüchern.")
+ce_only_px = ex3.checkbox("Nur PX-relevante", value=True, disabled=_presort is None,
+                          help="Erst nach der Vorsortierung verfügbar.")
+_long = build_export_long(corpus, _presort, klarname=ce_klar, only_px=ce_only_px)
+_wide = ce_layout.startswith("Breit")
+
+
+def _shape(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.drop(columns=["_themen_liste"], errors="ignore")
+    return to_wide_layout(df) if _wide else df
+
+
+if _long.empty:
+    st.warning("Keine Kommentare für den Export.")
+else:
+    import zipfile
+    if ce_split.startswith("Je Thema"):
+        _tn = [t for t, _ in SS.get("presort_taxonomy", _taxonomy)]
+        _parts = export_by_theme(_long, _tn)
+    elif ce_split.startswith("Je Markt"):
+        _parts = {mk: _long[_long["Market"] == mk].reset_index(drop=True)
+                  for mk in sorted(_long["Market"].unique())}
+    else:
+        _parts = {"Gesamt": _long}
+    _files = {}
+    for k, df in _parts.items():
+        _safe = re.sub(r"[^A-Za-z0-9_-]+", "_", k)[:40].strip("_") or "Teil"
+        _files[k] = (f"{_proj}_{_safe}_{_stamp}.xlsx",
+                     frames_to_xlsx({"Aussagen": _shape(df)}), len(df))
+    if len(_files) == 1:
+        (fn, data, n), = _files.values()
+        st.download_button(f"Excel herunterladen ({n} Aussagen)", data, file_name=fn,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           type="primary")
+    else:
+        _zbuf = io.BytesIO()
+        with zipfile.ZipFile(_zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for fn, data, _n in _files.values():
+                zf.writestr(fn, data)
+            # Alles in einer Arbeitsmappe, je Teil ein Blatt — zum Querlesen
+            zf.writestr(f"{_proj}_alle_teile_{_stamp}.xlsx",
+                        frames_to_xlsx({k: _shape(v) for k, v in _parts.items()}))
+        st.download_button(f"Alle {len(_files)} Dateien als ZIP", _zbuf.getvalue(),
+                           file_name=f"{_proj}_coding_export_{_stamp}.zip",
+                           mime="application/zip", type="primary")
+        _cols = st.columns(min(4, len(_files)))
+        for i, (k, (fn, data, n)) in enumerate(_files.items()):
+            _cols[i % len(_cols)].download_button(
+                f"{k} ({n})", data, file_name=fn, key=f"ce_dl_{i}",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    if ce_split.startswith("Je Thema"):
+        _multi = int((_long["_themen_liste"].apply(len) > 1).sum())
+        if _multi:
+            st.caption(f"{_multi} Kommentare sprechen mehrere Themen an und stehen deshalb in "
+                       f"mehreren Dateien (Spalte 'Themen' zeigt wo). Beim Auszählen über Themen "
+                       f"hinweg nach Kommentar-ID deduplizieren.")
+    with st.expander("Vorschau"):
+        st.dataframe(_shape(_long).head(50), use_container_width=True, hide_index=True)
 
 
 # ============================================================
@@ -5015,7 +5754,7 @@ with st.expander("⚡ Tempo, Kosten & Robustheit"):
                                    "eine Zusammenfassung von zwei Beiträgen ist keine Erkenntnis.")
     sub_summaries = st.checkbox("Auch Subthemen verdichten (mehr Calls, mehr Kosten)", value=False)
 
-split_options = ["markt", "forum", "modell", "community", "plattform", "datei", "sprache",
+split_options = ["markt", "forum", "bezug", "community", "plattform", "datei", "sprache",
                  "sprecherrolle", "obercode"]
 splits_selected = st.multiselect(
     "Auswertung splitten nach", split_options,
