@@ -1895,31 +1895,135 @@ def is_junk(text: str) -> str:
 # UK_FlyerTalk_Forums_mixed_2.mhtml). Die Quelle darf selbst Unterstriche enthalten —
 # deshalb von beiden Enden her lesen: erstes Stück = Markt, optional letzte Zahl = Nummer,
 # danach das letzte Stück = Bezug, alles dazwischen = Quelle.
-BEZUG_ALIASES = {
-    "airbus": "Airbus", "a350": "Airbus", "a350-900": "Airbus", "a3501000": "Airbus",
-    "boeing": "Boeing", "787": "Boeing", "b787": "Boeing", "dreamliner": "Boeing",
-    "mixed": "Mixed", "mix": "Mixed", "both": "Mixed", "beide": "Mixed", "vs": "Mixed",
-}
-BEZUG_VALUES = ["Airbus", "Boeing", "Mixed"]
+# Welche Bezugswerte es gibt (Airbus/Boeing, Marke A/Marke B …), legt das Studien-Setup fest.
+MIXED = "Mixed"
+UNKLAR = "Unklar"
+MIXED_ALIASES = ("mixed", "mix", "both", "beide", "vs", "vergleich")
 FILE_EXT_RE = r"\.(html?|mhtml|mht|txt|csv|xlsx|xls)$"
 
 
 def parse_filename_meta(filename: str) -> dict:
+    """Zerlegt den Dateinamen. 'bezug_token' ist das rohe Bezugs-Stück; aufgelöst wird es
+    erst mit dem Studien-Setup (resolve_bezug), damit spätere Änderungen am Setup greifen."""
     stem = re.sub(FILE_EXT_RE, "", safe_str(filename), flags=re.I)
     stem = re.sub(r"\s*\(\d+\)$", "", stem).strip()      # Browser-Duplikat "… (1)"
     parts = [x.strip() for x in re.split(r"_+", stem) if x.strip()]
-    out = {"markt": "", "forum": "", "bezug": "", "thread_nr": "", "schema_ok": False}
+    out = {"markt": "", "forum": "", "bezug_token": "", "thread_nr": ""}
     if len(parts) < 2:
         return out
     nr = parts.pop() if parts[-1].isdigit() and len(parts) >= 3 else ""
-    last = parts[-1]
     if len(parts) >= 3:
-        bez = BEZUG_ALIASES.get(last.lower(), last)
-        out.update(markt=parts[0], forum=" ".join(parts[1:-1]), bezug=bez, thread_nr=nr,
-                   schema_ok=last.lower() in BEZUG_ALIASES)
+        out.update(markt=parts[0], forum=" ".join(parts[1:-1]), bezug_token=parts[-1], thread_nr=nr)
     else:
         out.update(markt=parts[0], forum=" ".join(parts[1:]), thread_nr=nr)
     return out
+
+
+# ============================================================
+# STUDIEN-SETUP (generisch: Thema, Fragen, Vergleich, Zusatzspalten, Themenraster)
+# ============================================================
+STUDY_PRESETS = {
+    "Leer": {
+        "thema": "", "kontext": "", "fragen": [],
+        "bezug_name": "Bezug", "bezug_werte": [], "felder": [], "themen": [],
+    },
+    "Passenger Experience A350 vs. B787": {
+        "thema": "Passenger Experience in Großraumflugzeugen: Airbus A350 vs. Boeing 787",
+        "kontext": "Netnographie über Foren, Blogs, YouTube und Reddit in Europa, Amerika und "
+                   "Asien. Wie erleben und beschreiben Passagiere die Kabinen von A350 und 787?",
+        "fragen": [
+            "Perception and narratives: How are the A350 and B787 described, which stories keep recurring?",
+            "Drivers of interest, likes & dislikes: Which cabin features trigger enthusiasm or complaints?",
+            "Sharing motives: Why do passengers share, e.g. recommendation, experience report, warning, enthusiasm?",
+            "Expectations: Which wishes for today's and future widebody cabins are expressed?",
+            "Source: Only creators who have demonstrably flown the A350 or B787; age, gender and class where identifiable",
+        ],
+        "bezug_name": "Flugzeugmodell",
+        "bezug_werte": [
+            {"wert": "Airbus", "kuerzel": "airbus, a350", "merkmale": "Airbus A350, A350-900, A350-1000, 'the 350'"},
+            {"wert": "Boeing", "kuerzel": "boeing, 787, b787", "merkmale": "Boeing 787, 787-8/-9/-10, Dreamliner"},
+        ],
+        "felder": [
+            {"feld": "Airline", "beschreibung": "Airline, auf die sich das Erlebnis bezieht, wie im Text genannt", "werte": ""},
+            {"feld": "Kabinenklasse", "beschreibung": "Genannte Reiseklasse", "werte": "Economy, Premium Economy, Business, First, Unklar"},
+            {"feld": "Flugerfahrung belegt", "beschreibung": "Schreibt die Person, selbst mit A350 oder 787 geflogen zu sein? 'ja' nur bei eigener Erfahrung, nicht bei Hörensagen oder Spotting", "werte": "ja, nein, unklar"},
+            {"feld": "Valenz", "beschreibung": "Grundton gegenüber dem besprochenen Flugzeug/Kabinenmerkmal", "werte": "positiv, negativ, gemischt, neutral"},
+            {"feld": "Teilmotiv", "beschreibung": "Warum wird geteilt?", "werte": "Empfehlung, Erfahrungsbericht, Warnung, Begeisterung, Frage, Meinung ohne Erfahrung, Sonstiges"},
+            {"feld": "Wunsch/Erwartung", "beschreibung": "Äußert die Person einen Wunsch oder eine Erwartung an heutige oder künftige Kabinen?", "werte": "ja, nein"},
+            {"feld": "Alter", "beschreibung": "Nur wenn die Person ihr Alter selbst nennt (Zahl oder Spanne), sonst leer — nie schätzen", "werte": ""},
+            {"feld": "Geschlecht", "beschreibung": "Nur wenn die Person es selbst angibt ('as a woman…'). Nie aus dem Namen ableiten", "werte": "weiblich, männlich, divers, unklar"},
+        ],
+        "themen": [
+            {"thema": "Sitzkomfort", "beschreibung": "Sitzbreite, Sitzabstand/Beinfreiheit, Sitzanordnung (3-3-3 vs. 3-4-3, 2-4-2), Polsterung, Liegeposition, Flachbett"},
+            {"thema": "Raumgefühl & Kabinendesign", "beschreibung": "Kabinenbreite, Deckenhöhe, Gänge, Gepäckfächer, Optik und Atmosphäre der Kabine"},
+            {"thema": "Kabinenluft & Wohlbefinden", "beschreibung": "Luftfeuchtigkeit, Kabinendruck, Luftqualität, Temperatur, Jetlag, Müdigkeit, trockene Augen/Nase"},
+            {"thema": "Lärm & Ruhe", "beschreibung": "Triebwerks- und Kabinenlärm, Ruhe an Bord"},
+            {"thema": "Fenster & Licht", "beschreibung": "Fenstergröße, dimmbare Fenster vs. Rollos, Mood Lighting, Dunkelheit zum Schlafen"},
+            {"thema": "Waschräume", "beschreibung": "Anzahl, Größe, Sauberkeit, Wartezeiten"},
+            {"thema": "Unterhaltung & Konnektivität", "beschreibung": "Bildschirme, Bordunterhaltung, WLAN, Strom/USB"},
+            {"thema": "Service, Catering & Crew", "beschreibung": "Essen, Getränke, Crew, Amenity Kits, Bettwäsche"},
+            {"thema": "Flugruhe & Sicherheitsgefühl", "beschreibung": "Turbulenzen, ruhiges Fluggefühl, Sicherheitsempfinden, Vertrauen in Hersteller/Qualität"},
+            {"thema": "Gesamturteil & Präferenz", "beschreibung": "Votum für ein Modell oder Gesamtbild/Image ohne konkretes Kabinenmerkmal"},
+        ],
+    },
+}
+
+
+def _split_list(s) -> List[str]:
+    return [x.strip() for x in re.split(r"[,;\n]", safe_str(s)) if x.strip()]
+
+
+def normalize_study(raw: dict) -> dict:
+    """Setup aus UI/JSON in eine feste Form bringen (leere Zeilen raus, Listen gesplittet)."""
+    raw = raw or {}
+    fragen = raw.get("fragen") or []
+    if isinstance(fragen, str):
+        fragen = [l.strip() for l in fragen.splitlines() if l.strip()]
+    werte = []
+    for w in raw.get("bezug_werte") or []:
+        if safe_str(w.get("wert")):
+            werte.append({"wert": safe_str(w["wert"]),
+                          "kuerzel": [k.lower() for k in _split_list(w.get("kuerzel"))],
+                          "merkmale": safe_str(w.get("merkmale"))})
+    felder = []
+    for f in raw.get("felder") or []:
+        if safe_str(f.get("feld")):
+            felder.append({"feld": safe_str(f["feld"]), "beschreibung": safe_str(f.get("beschreibung")),
+                           "werte": _split_list(f.get("werte"))})
+    themen = [{"thema": safe_str(t.get("thema")), "beschreibung": safe_str(t.get("beschreibung"))}
+              for t in raw.get("themen") or [] if safe_str(t.get("thema"))]
+    return {"thema": safe_str(raw.get("thema")), "kontext": safe_str(raw.get("kontext")),
+            "fragen": [safe_str(f) for f in fragen if safe_str(f)],
+            "bezug_name": safe_str(raw.get("bezug_name")) or "Bezug",
+            "bezug_werte": werte, "felder": felder, "themen": themen}
+
+
+def bezug_values(study: dict) -> List[str]:
+    return [w["wert"] for w in study.get("bezug_werte", [])] + [MIXED]
+
+
+def bezug_aliases(study: dict) -> Dict[str, str]:
+    al = {a: MIXED for a in MIXED_ALIASES}
+    for w in study.get("bezug_werte", []):
+        al[w["wert"].lower()] = w["wert"]
+        for k in w["kuerzel"]:
+            al[k] = w["wert"]
+    return al
+
+
+def resolve_bezug(token: str, study: dict) -> str:
+    t = safe_str(token)
+    return bezug_aliases(study).get(t.lower(), t) if t else ""
+
+
+def study_context_block(study: dict) -> str:
+    """Studienkontext + Fragen für alle LLM-Schritte (Vorsortierung, Codebuch, Kodierung)."""
+    parts = []
+    if study.get("thema"):
+        parts.append(f"STUDIENTHEMA: {study['thema']}")
+    if study.get("kontext"):
+        parts.append(f"KONTEXT: {study['kontext']}")
+    return "\n".join(parts)
 
 
 # ── Tabellen-Import (CSV/Excel aus Chrome-Plugins für Reddit, YouTube …) ────
@@ -2036,7 +2140,8 @@ def frames_to_xlsx(sheets: Dict[str, pd.DataFrame]) -> bytes:
             df.to_excel(xw, sheet_name=sn, index=False)
             ws = xw.sheets[sn]
             for i, col in enumerate(df.columns):
-                is_text = col in ("Aussage", "text") or col in BEZUG_VALUES + ["Unklar"]
+                p90 = int(df[col].astype(str).str.len().quantile(0.9)) if len(df) else 0
+                is_text = col in ("Aussage", "text") or p90 > 120
                 width = 70 if is_text else min(
                     40, max(10, len(str(col)) + 2,
                             int(df[col].astype(str).str.len().quantile(0.9)) + 2 if len(df) else 0))
@@ -2131,69 +2236,111 @@ def build_user_stats(corpus: pd.DataFrame, klarname: bool = False,
 
 
 # ── Export für das Qual Coding Tool ─────────────────────────────────────────
-EXPORT_LONG_COLUMNS = ["Kommentar-ID", "Market", "Quelle", "Link", "Bezug", "Bezug (Datei)",
-                       "Themen", "Kabinenklasse", "Airline", "Username", "Datum", "Jahr",
-                       "Beitragsart", "Antwort auf", "Likes", "Aussage"]
-
-
-def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame] = None,
-                      klarname: bool = False, only_px: bool = True) -> pd.DataFrame:
-    """1 Zeile = 1 Kommentar mit allen Metadaten. Bezug = Kommentarebene (aus der
-    Vorsortierung), sonst Dateiebene."""
+def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], study: dict,
+                      klarname: bool = False, only_relevant: bool = True,
+                      filters: Optional[Dict[str, List[str]]] = None) -> pd.DataFrame:
+    """1 Zeile = 1 Kommentar mit allen Metadaten und den Zusatzspalten aus dem Setup.
+    Bezug = Kommentarebene (aus der Vorsortierung), sonst Dateiebene."""
     ok = corpus[corpus["qualitaet"] == "ok"].copy()
+    felder = [f["feld"] for f in study.get("felder", [])]
     if presort is not None and len(presort):
         ok = ok.merge(presort, on="kommentar_id", how="left")
-        if only_px:
-            ok = ok[ok["px_relevant"].fillna(True).astype(bool)]
+        if only_relevant:
+            ok = ok[ok["relevant"].fillna(True).astype(bool)]
     else:
-        ok["themen"] = [[] for _ in range(len(ok))]
-        ok["bezug_kommentar"], ok["kabinenklasse"], ok["airline"] = "", "", ""
-    ok["themen"] = ok["themen"].apply(lambda x: x if isinstance(x, list) else [])
-    bez = ok["bezug_kommentar"].fillna("").replace("Unklar", "")
+        ok["bezug_kommentar"] = ""
+        for c in ("themen", "fragen"):
+            ok[c] = [[] for _ in range(len(ok))]
+        ok["felder"] = [{} for _ in range(len(ok))]
+    for c in ("themen", "fragen"):
+        ok[c] = ok[c].apply(lambda x: x if isinstance(x, list) else [])
+    ok["felder"] = ok["felder"].apply(lambda x: x if isinstance(x, dict) else {})
+    for feld, werte in (filters or {}).items():
+        if werte:
+            ok = ok[ok["felder"].apply(lambda d: safe_str(d.get(feld)) in werte)]
+    bn = study.get("bezug_name") or "Bezug"
+    bez = ok["bezug_kommentar"].fillna("").replace(UNKLAR, "")
     out = pd.DataFrame({
         "Kommentar-ID": ok["kommentar_id"],
         "Market": ok["markt"].replace("", "Unbekannt"),
         "Quelle": ok["forum"].replace("", "Unbekannt"),
         "Link": ok["url"],
-        "Bezug": bez.where(bez != "", ok["bezug"].replace("", "Unklar")),
-        "Bezug (Datei)": ok["bezug"],
+        bn: bez.where(bez != "", ok["bezug"].replace("", UNKLAR)),
+        f"{bn} (Datei)": ok["bezug"],
         "Themen": ok["themen"].apply(lambda x: " | ".join(x)),
-        "Kabinenklasse": ok["kabinenklasse"].fillna(""),
-        "Airline": ok["airline"].fillna(""),
-        "Username": (ok["autor"] if klarname else ok["autor_pseudonym"]).replace("", "(ohne Namen)"),
-        "Datum": ok["datum"].where(ok["datum"] != "", ok["datum_roh"]),
-        "Jahr": ok["jahr"],
-        "Beitragsart": ok["beitragsart"],
-        "Antwort auf": ok["antwort_auf"] if klarname else ok["antwort_auf_pseudonym"],
-        "Likes": ok["likes"],
-        "Aussage": ok["text"],
-    }).reset_index(drop=True)
-    out["_themen_liste"] = ok["themen"].values
+        "Forschungsfragen": ok["fragen"].apply(lambda x: ", ".join(f"F{i}" for i in x)),
+    })
+    for f in felder:
+        out[f] = ok["felder"].apply(lambda d, f=f: safe_str(d.get(f))).values
+    out["Username"] = (ok["autor"] if klarname else ok["autor_pseudonym"]).replace("", "(ohne Namen)").values
+    out["Datum"] = ok["datum"].where(ok["datum"] != "", ok["datum_roh"]).values
+    out["Jahr"] = ok["jahr"].values
+    out["Beitragsart"] = ok["beitragsart"].values
+    out["Antwort auf"] = (ok["antwort_auf"] if klarname else ok["antwort_auf_pseudonym"]).values
+    out["Likes"] = ok["likes"].values
+    out["Aussage"] = ok["text"].values
+    out = out.reset_index(drop=True)
+    out["_themen_liste"] = list(ok["themen"].values)
+    out["_fragen_liste"] = list(ok["fragen"].values)
     return out
+
+
+def _drop_helpers(df: pd.DataFrame) -> pd.DataFrame:
+    return df.drop(columns=[c for c in df.columns if c.startswith("_")]).reset_index(drop=True)
 
 
 def export_by_theme(long_df: pd.DataFrame, themes: List[str]) -> Dict[str, pd.DataFrame]:
-    """Ein Blatt/eine Datei je Thema. Ein Kommentar mit mehreren Themen steht in jedem
-    seiner Themen — die Spalte 'Themen' zeigt, wo er noch auftaucht."""
+    """Ein Tab je Oberthema. Ein Kommentar mit mehreren Themen steht in jedem seiner Themen —
+    die Spalte 'Themen' zeigt, wo er noch auftaucht."""
     out = {}
-    for t in themes + ["Ohne Thema"]:
-        if t == "Ohne Thema":
-            sub = long_df[long_df["_themen_liste"].apply(len) == 0]
-        else:
-            sub = long_df[long_df["_themen_liste"].apply(lambda x: t in x)]
+    for t in themes:
+        sub = long_df[long_df["_themen_liste"].apply(lambda x: t in x)]
         if len(sub):
-            out[t] = sub.drop(columns=["_themen_liste"]).reset_index(drop=True)
+            out[t] = _drop_helpers(sub)
+    rest = long_df[long_df["_themen_liste"].apply(len) == 0]
+    if len(rest):
+        out["Ohne Thema"] = _drop_helpers(rest)
     return out
 
 
-def to_wide_layout(long_df: pd.DataFrame) -> pd.DataFrame:
-    """Airbus | Boeing | Mixed nebeneinander. Achtung: Zeilen sind dann keine Datensätze mehr —
-    Markt und Nutzer gehen pro Zelle verloren. Deshalb mit Kurzkennung [ID · Markt] je Zelle."""
+def export_by_question(long_df: pd.DataFrame, fragen: List[str]) -> Dict[str, pd.DataFrame]:
+    """Ein Tab je Forschungsfrage (F1, F2 …): alle Beiträge, die zu dieser Frage etwas beitragen."""
+    out = {}
+    for i, _q in enumerate(fragen, 1):
+        sub = long_df[long_df["_fragen_liste"].apply(lambda x: i in x)]
+        if len(sub):
+            out[f"F{i}"] = _drop_helpers(sub)
+    return out
+
+
+def overview_sheet(parts: Dict[str, pd.DataFrame], study: dict, label: str) -> pd.DataFrame:
+    """Erstes Blatt: was steht in welchem Tab, mit Basis-N, plus Fragen-Legende."""
+    bn = study.get("bezug_name") or "Bezug"
+    rows = []
+    for k, df in parts.items():
+        row = {label: k, "Kommentare": len(df), "Nutzer": df.loc[df["Username"] != "(ohne Namen)",
+                                                                  "Username"].nunique()}
+        for b in bezug_values(study) + [UNKLAR]:
+            row[b] = int((df[bn] == b).sum()) if bn in df.columns else 0
+        rows.append(row)
+    ov = pd.DataFrame(rows)
+    leg = pd.DataFrame({label: [f"F{i}" for i in range(1, len(study.get("fragen", [])) + 1)],
+                        "Kommentare": study.get("fragen", [])})
+    if len(leg):
+        ov = pd.concat([ov, pd.DataFrame([{label: ""}]),
+                        pd.DataFrame([{label: "Forschungsfragen", "Kommentare": ""}]),
+                        leg.rename(columns={"Kommentare": "Kommentare"})], ignore_index=True)
+    return ov.fillna("")
+
+
+def to_wide_layout(long_df: pd.DataFrame, study: dict) -> pd.DataFrame:
+    """Bezugswerte nebeneinander (z. B. Airbus | Boeing | Mixed). Achtung: Zeilen sind dann
+    keine Datensätze mehr — deshalb mit Kurzkennung [ID · Markt] je Zelle."""
+    bn = study.get("bezug_name") or "Bezug"
     cols = {}
-    for b in BEZUG_VALUES + ["Unklar"]:
-        sub = long_df[long_df["Bezug"] == b]
-        cols[b] = [f"[{r['Kommentar-ID']} · {r['Market']}] {r['Aussage']}"
-                   for _, r in sub.iterrows()]
+    for b in bezug_values(study) + [UNKLAR]:
+        sub = long_df[long_df[bn] == b]
+        cols[b] = [f"[{r['Kommentar-ID']} · {r['Market']}] {r['Aussage']}" for _, r in sub.iterrows()]
     n = max([len(v) for v in cols.values()] + [0])
     return pd.DataFrame({k: v + [""] * (n - len(v)) for k, v in cols.items() if v})
 
@@ -3343,84 +3490,86 @@ def source_register(corpus: pd.DataFrame, file_results: List[dict]) -> pd.DataFr
 
 
 # ============================================================
-# THEMEN-VORSORTIERUNG (Funnel vor dem Qual Coding Tool)
+# THEMEN-VORSORTIERUNG (Funnel vor dem Qual Coding Tool) — generisch
 # ============================================================
-# Stufe 1: Ist der Beitrag überhaupt Passenger Experience?  (Spotter-Talk, Optik außen,
-#          Wirtschaftlichkeit, Off-Topic fliegen raus — aber nachvollziehbar, nicht still)
-# Stufe 2: Auf welches Flugzeug bezieht sich DIESER Beitrag? In einem "mixed"-Thread
-#          spricht ein Großteil der Beiträge nur über eines der beiden Modelle.
-# Stufe 3: Welche PX-Themen spricht er an (mehrere möglich)?
-# Dazu Kabinenklasse und Airline: viele PX-Merkmale (Sitz, IFE, Catering) entscheidet
-# die Airline, nicht der Hersteller — ohne diese Felder vergleicht man Äpfel mit Airlines.
-DEFAULT_PX_TAXONOMY = [
-    ("Sitzkomfort", "Sitzbreite, Sitzabstand/Beinfreiheit, Sitzanordnung (z. B. 3-3-3 vs. 3-4-3, "
-                    "2-4-2), Polsterung, Liegeposition, Flachbett"),
-    ("Raumgefühl & Kabinendesign", "Kabinenbreite, Deckenhöhe, Gänge, Gepäckfächer, Optik und "
-                                   "Atmosphäre der Kabine, Enge vs. Großzügigkeit"),
-    ("Kabinenluft & Wohlbefinden", "Luftfeuchtigkeit, Kabinendruck/Kabinenhöhe, Luftqualität, "
-                                   "Temperatur, Jetlag, Müdigkeit, Kopfschmerzen, trockene Augen/Nase"),
-    ("Lärm & Ruhe", "Triebwerks- und Kabinenlärm, Lautstärke, Ruhe an Bord"),
-    ("Fenster & Licht", "Fenstergröße, dimmbare/elektrochrome Fenster vs. Rollos, Kabinenbeleuchtung, "
-                        "Mood Lighting, Dunkelheit zum Schlafen"),
-    ("Waschräume", "Anzahl, Größe, Sauberkeit, Wartezeiten der Toiletten"),
-    ("Unterhaltung & Konnektivität", "Bildschirme, Bordunterhaltung, WLAN, Strom/USB"),
-    ("Service, Catering & Crew", "Essen, Getränke, Crew, Amenity Kits, Bettwäsche, Service-Abläufe"),
-    ("Flugruhe & Sicherheitsgefühl", "Turbulenzen, ruhiges Fluggefühl, Sicherheitsempfinden, "
-                                     "Vertrauen in Hersteller/Qualität"),
-    ("Gesamtpräferenz", "Reines Votum für ein Modell ohne konkrete PX-Begründung "
-                        "('787 all the way', 'A350 is better')"),
-]
-PRESORT_BEZUG = ["Airbus", "Boeing", "Mixed", "Unklar"]
-PRESORT_KLASSEN = ["Economy", "Premium Economy", "Business", "First", "Unklar"]
+# Je Kommentar: relevant für die Studie? Bezug (welcher Vergleichsgegenstand)? Welche
+# Oberthemen? Zu welchen Forschungsfragen trägt er bei? Und die Zusatzspalten aus dem
+# Setup (z. B. Airline, Klasse, Motiv). Kodiert wird danach im Qual Coding Tool — je Tab.
 PRESORT_BATCH = 15
 
 SYSTEM_PRESORT = (
-    "You pre-sort online comments for a qualitative passenger-experience study comparing the "
-    "Airbus A350 and the Boeing 787 Dreamliner. You classify, you never rewrite or summarise. "
-    "You only use what the comment says (plus the given thread context). "
-    "Return valid JSON only, no markdown fences, no preamble."
+    "You pre-sort online comments for a qualitative netnography study. You classify, you never "
+    "rewrite or summarise. You only use what the comment says plus the given thread context. "
+    "You never guess personal attributes (age, gender, origin) from names or writing style — "
+    "only from explicit self-disclosure. Return valid JSON only, no markdown fences, no preamble."
 )
 
 
-def build_presort_prompt(items: List[dict], taxonomy: List[Tuple[str, str]],
-                         thread_title: str, file_bezug: str) -> str:
-    themes = "\n".join(f'- "{n}": {d}' for n, d in taxonomy)
+def _study_header(study: dict) -> str:
+    q = "\n".join(f"F{i}. {f}" for i, f in enumerate(study.get("fragen", []), 1)) or "(none)"
+    bn = study.get("bezug_name") or "Bezug"
+    werte = "\n".join(f'- "{w["wert"]}": {w["merkmale"] or w["wert"]}'
+                      for w in study.get("bezug_werte", []))
+    return (f"STUDY TOPIC: {study.get('thema') or '(not specified)'}\n"
+            f"CONTEXT: {study.get('kontext') or '-'}\n\nRESEARCH QUESTIONS:\n{q}\n\n"
+            f"COMPARISON DIMENSION '{bn}':\n{werte or '- (none)'}")
+
+
+def build_presort_prompt(items: List[dict], study: dict, thread_title: str,
+                         file_bezug: str) -> str:
+    bn = study.get("bezug_name") or "Bezug"
+    vals = [w["wert"] for w in study.get("bezug_werte", [])]
+    themes = "\n".join(f'- "{t["thema"]}": {t["beschreibung"]}' for t in study.get("themen", []))
+    fields = "\n".join(
+        f'- "{f["feld"]}": {f["beschreibung"]}'
+        + (f' — allowed values: {", ".join(chr(34) + v + chr(34) for v in f["werte"])}'
+           if f["werte"] else " — free text, \"\" if not stated")
+        for f in study.get("felder", []))
     lines = []
     for it in items:
         ctx = f' [reply to {it["reply_to"]}: "{it["parent"][:220]}"]' if it.get("parent") else \
               (f" [reply to {it['reply_to']}]" if it.get("reply_to") else "")
         lines.append(f'{it["id"]}.{ctx} {it["text"][:1800]}')
-    return f"""THREAD: "{thread_title}"
-THE THREAD/VIDEO AS A WHOLE IS ABOUT: {file_bezug or "unknown"}
+    bez_opts = ", ".join(f'"{v}"' for v in vals + [MIXED, UNKLAR])
+    example_fields = "{" + ", ".join(f'"{f["feld"]}": "..."' for f in study.get("felder", [])) + "}"
+    return f"""{_study_header(study)}
+
+THREAD: "{thread_title}"
+THE THREAD/SOURCE AS A WHOLE IS ABOUT ({bn}): {file_bezug or "unknown"}
 
 For EVERY comment below return one object:
 - "id": the number of the comment
-- "px": true if the comment says anything about the passenger experience on board
-  (seats, cabin, air, noise, windows, lavatories, IFE, service, ride, felt safety, or a plain
-  preference vote for one of the two aircraft). false for spotting/exterior looks, engineering,
-  economics, airline business, jokes, greetings, off-topic.
-- "bezug": which aircraft THIS comment refers to:
-  "Airbus" (A350 only), "Boeing" (787/Dreamliner only), "Mixed" (compares or mentions both),
-  "Unklar" (no specific aircraft). For replies, use the reply context. If the comment clearly
-  continues the thread topic without naming a type, use the thread's aircraft.
+- "relevant": true if the comment contributes anything to the study topic or at least one
+  research question; false for off-topic, jokes, greetings, spam, pure meta-discussion.
+- "bezug": which {bn} THIS comment refers to: {bez_opts}.
+  "{MIXED}" = compares or mentions several; "{UNKLAR}" = none recognisable. For replies use the
+  reply context; if the comment clearly continues the thread topic without naming one, use the
+  thread's {bn}.
 - "themen": list of matching theme names, EXACTLY as written below (0 to 4). Only themes the
-  comment actually addresses. Empty list if px is false.
-- "klasse": cabin class mentioned: "Economy", "Premium Economy", "Business", "First" or "Unklar".
-- "airline": airline the experience refers to, as named in the comment ("" if none).
+  comment actually addresses. Empty if not relevant.
+- "fragen": list of research question numbers (1, 2, …) this comment contributes to.
+- "felder": object with one value per field below. Use only allowed values where given;
+  "" if the comment does not state it. Never infer from usernames.
 
 THEMES:
-{themes}
+{themes or "- (none)"}
+
+FIELDS:
+{fields or "- (none)"}
 
 COMMENTS:
 {chr(10).join(lines)}
 
-Answer as JSON: {{"items": [{{"id": 1, "px": true, "bezug": "Airbus", "themen": ["..."], "klasse": "Economy", "airline": ""}}]}}"""
+Answer as JSON: {{"items": [{{"id": 1, "relevant": true, "bezug": "{(vals + [MIXED])[0]}", "themen": ["..."], "fragen": [1], "felder": {example_fields}}}]}}"""
 
 
-def _parse_presort(txt: str, local_ids: List[int], theme_names: List[str],
-                   log: RunLog, bezug_ctx: str) -> Dict[int, dict]:
+def _parse_presort(txt: str, local_ids: List[int], study: dict, log: RunLog,
+                   bezug_ctx: str) -> Dict[int, dict]:
+    theme_names = [t["thema"] for t in study.get("themen", [])]
     lut = {n.lower(): n for n in theme_names}
     lut.update({_norm_code(n): n for n in theme_names})
+    bez_ok = {v.lower(): v for v in bezug_values(study) + [UNKLAR]}
+    n_q = len(study.get("fragen", []))
     out = {}
     for o in _extract_result_list(parse_json_loose(txt)):
         lid = _coerce_int_id(o.get("id"))
@@ -3433,38 +3582,48 @@ def _parse_presort(txt: str, local_ids: List[int], theme_names: List[str],
         if unknown:
             log.add("Vorsortierung", "HALLUZINATION",
                     f"Unbekannte Themen verworfen: {', '.join(unknown)[:200]}", bezug_ctx)
-        bez = safe_str(o.get("bezug")).capitalize()
-        bez = bez if bez in PRESORT_BEZUG else "Unklar"
-        kl = next((k for k in PRESORT_KLASSEN if k.lower() == safe_str(o.get("klasse")).lower()),
-                  "Unklar")
-        px = o.get("px")
-        px = px if isinstance(px, bool) else safe_str(px).lower() in ("true", "1", "yes", "ja")
-        out[lid] = {"px_relevant": bool(px), "bezug_kommentar": bez,
-                    "themen": list(dict.fromkeys(themen)) if px else [],
-                    "kabinenklasse": kl, "airline": safe_str(o.get("airline"))[:60]}
+        rel = o.get("relevant", o.get("px"))
+        rel = rel if isinstance(rel, bool) else safe_str(rel).lower() in ("true", "1", "yes", "ja")
+        fragen = sorted({q for q in (_coerce_int_id(x) for x in (o.get("fragen") or []))
+                         if q and 1 <= q <= n_q})
+        raw_f = o.get("felder") if isinstance(o.get("felder"), dict) else {}
+        raw_f = {safe_str(k).lower(): v for k, v in raw_f.items()}
+        felder = {}
+        for f in study.get("felder", []):
+            v = safe_str(raw_f.get(f["feld"].lower()))
+            if f["werte"]:
+                v = next((w for w in f["werte"] if w.lower() == v.lower()), "")
+            felder[f["feld"]] = v[:80]
+        out[lid] = {"relevant": bool(rel),
+                    "bezug_kommentar": bez_ok.get(safe_str(o.get("bezug")).lower(), UNKLAR),
+                    "themen": list(dict.fromkeys(themen)) if rel else [],
+                    "fragen": fragen if rel else [], "felder": felder}
     return out
 
 
-def presort_comments(corpus: pd.DataFrame, taxonomy: List[Tuple[str, str]], cfg: dict,
-                     log: RunLog, workers: int = MAX_WORKERS_DEFAULT, use_cache: bool = True,
+def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
+                     workers: int = MAX_WORKERS_DEFAULT, use_cache: bool = True,
                      progress: Callable = None) -> pd.DataFrame:
     """Vorsortierung je Datei in Batches (gemeinsamer Thread-Kontext), mit Antwort-Kontext.
     Mechanik wie die Kodierung: abgeschnittene Batches werden halbiert, Fehlende einzeln
     nachgeholt; was dann noch fehlt, wird als NICHT_KLASSIFIZIERT geführt — nie still."""
-    cols = ["kommentar_id", "px_relevant", "bezug_kommentar", "themen", "kabinenklasse",
-            "airline", "status"]
+    cols = ["kommentar_id", "relevant", "bezug_kommentar", "themen", "fragen", "felder", "status"]
     work = corpus[corpus["qualitaet"] == "ok"]
     if work.empty:
         return pd.DataFrame(columns=cols)
-    theme_names = [n for n, _ in taxonomy]
-    full = corpus.set_index("kommentar_id")
+    n_fields = len(study.get("felder", []))
+    # (Datei, Autor) -> [(Position, Text)] — einmal aufbauen statt je Antwort den Korpus zu scannen
+    by_author: Dict[Tuple[str, str], List[Tuple[int, str]]] = defaultdict(list)
+    for d, a, pos, t in corpus[["datei", "autor", "position", "text"]].itertuples(index=False):
+        if a:
+            by_author[(d, a)].append((int(pos), t))
 
     def parent_text(row) -> str:
         if not row["antwort_auf"]:
             return ""
-        prev = full[(full["datei"] == row["datei"]) & (full["autor"] == row["antwort_auf"])
-                    & (full["position"] < row["position"])]
-        return safe_str(prev.iloc[-1]["text"]) if len(prev) else ""
+        prev = [t for pos, t in by_author.get((row["datei"], row["antwort_auf"]), [])
+                if pos < int(row["position"])]
+        return safe_str(prev[-1]) if prev else ""
 
     def run_chunk(rows: List[dict], ctx: dict, depth: int = 0) -> Dict[str, dict]:
         if not rows:
@@ -3473,14 +3632,15 @@ def presort_comments(corpus: pd.DataFrame, taxonomy: List[Tuple[str, str]], cfg:
                   "parent": r["parent"]} for i, r in enumerate(rows)]
         local_ids = [it["id"] for it in items]
         bezug_ctx = f"{rows[0]['kommentar_id']}…{rows[-1]['kommentar_id']} ({len(rows)})"
-        prompt = build_presort_prompt(items, taxonomy, ctx["titel"], ctx["bezug"])
+        prompt = build_presort_prompt(items, study, ctx["titel"], ctx["bezug"])
 
         def _valid(t):
             return len(_extract_result_list(parse_json_loose(t))) >= max(1, len(items) // 2)
 
         try:
             txt, tok, cost, finish, cached = call_llm_cached(
-                prompt, SYSTEM_PRESORT, max_tokens=min(300 + 90 * len(items), 4000),
+                prompt, SYSTEM_PRESORT,
+                max_tokens=min(300 + (90 + 25 * n_fields) * len(items), 6000),
                 temperature=0.0, llm_cfg=cfg, validate=_valid, use_cache=use_cache)
             log.account(tok, cost, cached)
         except Exception as e:
@@ -3494,7 +3654,7 @@ def presort_comments(corpus: pd.DataFrame, taxonomy: List[Tuple[str, str]], cfg:
                 return res
             log.add("Vorsortierung", "TRUNCATED", "Antwort abgeschnitten (Einzelcall)", bezug_ctx)
             return {}
-        parsed = _parse_presort(txt, local_ids, theme_names, log, bezug_ctx)
+        parsed = _parse_presort(txt, local_ids, study, log, bezug_ctx)
         return {rows[lid - 1]["kommentar_id"]: rec for lid, rec in parsed.items()}
 
     jobs = []
@@ -3519,13 +3679,9 @@ def presort_comments(corpus: pd.DataFrame, taxonomy: List[Tuple[str, str]], cfg:
                 progress(done, len(jobs), f"Vorsortierung: {done}/{len(jobs)} Pakete")
 
     # Reparatur: Fehlende einzeln nachholen
-    by_id = {r["kommentar_id"]: (r, {"titel": safe_str(r["thread_titel"]),
-                                     "bezug": safe_str(r["bezug"])})
-             for _, r in work.iterrows()}
-    missing = [cid for cid in work["kommentar_id"] if cid not in results]
-    for cid in missing:
-        r, ctx = by_id[cid]
-        results.update(run_chunk([dict(r, parent=parent_text(r))], ctx))
+    for _, r in work[~work["kommentar_id"].isin(results.keys())].iterrows():
+        results.update(run_chunk([dict(r, parent=parent_text(r))],
+                                 {"titel": safe_str(r["thread_titel"]), "bezug": safe_str(r["bezug"])}))
 
     rows = []
     for cid in work["kommentar_id"]:
@@ -3534,25 +3690,60 @@ def presort_comments(corpus: pd.DataFrame, taxonomy: List[Tuple[str, str]], cfg:
             rows.append(dict(rec, kommentar_id=cid, status="ok"))
         else:
             log.add("Vorsortierung", "NICHT_KLASSIFIZIERT", "Auch einzeln keine gültige Antwort", cid)
-            rows.append({"kommentar_id": cid, "px_relevant": True, "bezug_kommentar": "Unklar",
-                         "themen": [], "kabinenklasse": "Unklar", "airline": "",
-                         "status": "NICHT_KLASSIFIZIERT"})
+            rows.append({"kommentar_id": cid, "relevant": True, "bezug_kommentar": UNKLAR,
+                         "themen": [], "fragen": [], "felder": {}, "status": "NICHT_KLASSIFIZIERT"})
     return pd.DataFrame(rows, columns=cols)
 
 
-def presort_overview(corpus: pd.DataFrame, presort: pd.DataFrame,
-                     theme_names: List[str]) -> pd.DataFrame:
+def suggest_themes(study: dict, corpus: Optional[pd.DataFrame], cfg: dict, log: RunLog,
+                   n_sample: int = 80) -> List[dict]:
+    """Oberthemen-Raster aus Thema + Fragen + (falls vorhanden) einer Stichprobe vorschlagen.
+    Bewusst grob (6–12 Themen): das Raster ist der Trichter, das Codebuch entsteht danach."""
+    sample = ""
+    if corpus is not None and len(corpus):
+        ok = corpus[corpus["qualitaet"] == "ok"]
+        smp = stratified_sample(ok, n_sample, seed=7) if len(ok) else ok
+        sample = "\n".join(f"- {t[:300]}" for t in smp["text"].tolist())
+    prompt = f"""{_study_header(study)}
+
+SAMPLE OF COMMENTS FROM THE MATERIAL:
+{sample or "(no material yet)"}
+
+Propose 6 to 12 top-level themes ("Oberthemen") to pre-sort ALL comments of this study before
+detailed qualitative coding. Requirements:
+- Themes are content areas the comments talk about, grounded in the sample and the questions.
+- Mutually distinct, each broad enough to collect substantial material, none a catch-all.
+- Do NOT turn per-comment attributes (motive, sentiment, demographics) into themes — those are
+  separate fields.
+- Names short and in {OUTPUT_LANGUAGE}; description lists concrete aspects/examples (in {OUTPUT_LANGUAGE}).
+
+Answer as JSON: {{"themen": [{{"thema": "...", "beschreibung": "..."}}]}}"""
+    try:
+        txt, tok, cost, finish, cached = call_llm_cached(
+            prompt, SYSTEM_PRESORT, max_tokens=2500, temperature=0.2, llm_cfg=cfg,
+            validate=lambda t: bool((parse_json_loose(t) or {}).get("themen")))
+        log.account(tok, cost, cached)
+    except Exception as e:
+        log.add("Themenraster", "API_ERROR", str(e)[:400])
+        return []
+    data = parse_json_loose(txt) or {}
+    return [{"thema": normalize_code_name(t.get("thema", "")),
+             "beschreibung": norm_ws(t.get("beschreibung", ""))}
+            for t in (data.get("themen") or []) if isinstance(t, dict) and t.get("thema")]
+
+
+def presort_overview(corpus: pd.DataFrame, presort: pd.DataFrame, study: dict) -> pd.DataFrame:
     """Thema × Bezug mit Kommentar- und Nutzerzahlen — der Trichter auf einen Blick."""
     ok = corpus[corpus["qualitaet"] == "ok"].merge(presort, on="kommentar_id")
-    ok = ok[ok["px_relevant"]]
+    ok = ok[ok["relevant"]]
     ex = ok.explode("themen")
     ex["themen"] = ex["themen"].fillna("Ohne Thema")
     rows = []
-    for t in theme_names + ["Ohne Thema"]:
+    for t in [t["thema"] for t in study.get("themen", [])] + ["Ohne Thema"]:
         g = ex[ex["themen"] == t]
         row = {"Thema": t, "Kommentare": int(g["kommentar_id"].nunique()),
                "Nutzer": int(g.loc[g["autor"] != "", "autor"].nunique())}
-        for b in PRESORT_BEZUG:
+        for b in bezug_values(study) + [UNKLAR]:
             row[b] = int(g.loc[g["bezug_kommentar"] == b, "kommentar_id"].nunique())
         rows.append(row)
     return pd.DataFrame(rows)
@@ -5125,6 +5316,78 @@ if fixed_salt:
 
 
 # ============================================================
+# SCHRITT 0 — Studie festlegen
+# ============================================================
+SS.setdefault("study_src", _copy.deepcopy(STUDY_PRESETS["Leer"]))
+SS.setdefault("study_ver", 0)
+_src, _v = SS["study_src"], SS["study_ver"]
+step_header(0, "Studie festlegen", "Thema, Forschungsfragen, Vergleich und Zusatzspalten — "
+                                   "steuert Vorsortierung, Export und Analyse.",
+            done=bool(_src.get("thema") or _src.get("fragen")))
+with st.expander("Studien-Setup", expanded=not (_src.get("thema") or _src.get("fragen"))):
+    s1, s2, s3 = st.columns([1.4, 0.8, 1.2])
+    _preset = s1.selectbox("Vorlage", list(STUDY_PRESETS.keys()), key="study_preset")
+    if s2.button("Vorlage laden"):
+        SS["study_src"] = _copy.deepcopy(STUDY_PRESETS[_preset])
+        SS["study_ver"] += 1
+        st.rerun()
+    _up = s3.file_uploader("Setup laden (.json)", type=["json"], key=f"study_up_{_v}")
+    if _up is not None:
+        try:
+            SS["study_src"] = json.loads(_up.read().decode("utf-8"))
+            SS["study_ver"] += 1
+            st.rerun()
+        except Exception as e:
+            st.error(f"Setup-Datei nicht lesbar: {e}")
+
+    _thema = st.text_input("Thema der Studie", value=_src.get("thema", ""), key=f"st_thema_{_v}",
+                           placeholder="z. B. Passenger Experience A350 vs. B787")
+    _kontext = st.text_area("Kontext (optional)", value=_src.get("kontext", ""), height=70,
+                            key=f"st_kontext_{_v}",
+                            placeholder="Kategorie, Märkte, Quellenarten, Anlass der Studie")
+    _fragen_txt = st.text_area("Forschungsfragen (eine pro Zeile — werden zu F1, F2 …)",
+                               value="\n".join(_src.get("fragen", [])), height=130,
+                               key=f"st_fragen_{_v}")
+    st.markdown("**Vergleichsgegenstand** — steht im Dateinamen an Bezugs-Stelle; "
+                "„mixed“ gibt es immer zusätzlich.")
+    _bn = st.text_input("Name der Vergleichsdimension", value=_src.get("bezug_name", "Bezug"),
+                        key=f"st_bn_{_v}", placeholder="z. B. Flugzeugmodell, Marke, Produkt")
+    _bw = st.data_editor(
+        pd.DataFrame(_src.get("bezug_werte") or [], columns=["wert", "kuerzel", "merkmale"]),
+        num_rows="dynamic", use_container_width=True, hide_index=True, key=f"st_bw_{_v}",
+        column_config={"wert": st.column_config.TextColumn("Wert (Spaltenname im Export)"),
+                       "kuerzel": st.column_config.TextColumn("Kürzel im Dateinamen (Komma)"),
+                       "merkmale": st.column_config.TextColumn("Woran erkennt man ihn im Text?")})
+    st.markdown("**Zusatzspalten** — die KI füllt sie je Kommentar; mit erlaubten Werten "
+                "werden sie zu Filtern und Split-Variablen.")
+    _fe = st.data_editor(
+        pd.DataFrame([{**f, "werte": ", ".join(f["werte"]) if isinstance(f.get("werte"), list)
+                       else safe_str(f.get("werte"))} for f in (_src.get("felder") or [])],
+                     columns=["feld", "beschreibung", "werte"]),
+        num_rows="dynamic", use_container_width=True, hide_index=True, key=f"st_fe_{_v}",
+        column_config={"feld": st.column_config.TextColumn("Spalte"),
+                       "beschreibung": st.column_config.TextColumn("Was soll drinstehen?",
+                                                                   width="large"),
+                       "werte": st.column_config.TextColumn("Erlaubte Werte (Komma, leer = frei)")})
+
+_study_raw = {"thema": _thema, "kontext": _kontext, "fragen": _fragen_txt, "bezug_name": _bn,
+              "bezug_werte": _bw.to_dict("records"), "felder": _fe.to_dict("records"),
+              "themen": _src.get("themen", [])}
+study = normalize_study(_study_raw)
+SS["study"] = study
+with st.expander("Setup speichern"):
+    st.caption("Als JSON sichern und im Team teilen — so arbeiten alle mit denselben Fragen, "
+               "Spalten und demselben Themenraster.")
+    st.download_button("Setup herunterladen (.json)",
+                       json.dumps({**study, "bezug_werte": [{**w, "kuerzel": ", ".join(w["kuerzel"])}
+                                                            for w in study["bezug_werte"]],
+                                   "felder": [{**f, "werte": ", ".join(f["werte"])}
+                                              for f in study["felder"]]},
+                                  ensure_ascii=False, indent=2).encode("utf-8"),
+                       file_name="studien_setup.json", mime="application/json")
+
+
+# ============================================================
 # SCHRITT 1 — Dateien
 # ============================================================
 step_header(1, "Quellen hochladen", "MHTML/HTML-Seiten oder CSV/Excel-Kommentarexporte. "
@@ -5231,8 +5494,8 @@ if uploads:
         fm = parse_filename_meta(up.name)
         SS["file_meta"].setdefault(up.name, {
             "community": (fm["forum"] or re.sub(FILE_EXT_RE, "", up.name, flags=re.I))[:60],
-            "markt": fm["markt"], "forum": fm["forum"], "bezug": fm["bezug"],
-            "thread_nr": fm["thread_nr"], "schema_ok": fm["schema_ok"],
+            "markt": fm["markt"], "forum": fm["forum"], "bezug_token": fm["bezug_token"],
+            "thread_nr": fm["thread_nr"],
             "plattform": "", "thread_titel": safe_str(dmeta.get("thread_titel")),
             "url": safe_str(dmeta.get("url")),
             "abrufdatum": abruf,
@@ -5313,7 +5576,7 @@ for name, f in SS["files"].items():
         "Max Zeichen": max(lens) if lens else 0,
         "Markt": m.get("markt", ""),
         "Quelle": m.get("forum", ""),
-        "Bezug": m.get("bezug", ""),
+        "Bezug": m.get("bezug_manual") or resolve_bezug(m.get("bezug_token", ""), study),
         "Von Seite angegeben": ex.get("angegebene_gesamtzahl") or None,
         "Community": m["community"],
         "Thread-Titel": m["thread_titel"] or ex.get("thread_title", ""),
@@ -5339,11 +5602,13 @@ if n_bad:
 else:
     st.success(f"Alle {len(pf_df)} Dateien sauber extrahiert.")
 
-_no_schema = pf_df[(pf_df["Markt"] == "") | (~pf_df["Bezug"].isin(BEZUG_VALUES))]["Datei"].tolist()
+_no_schema = pf_df[(pf_df["Markt"] == "") | (~pf_df["Bezug"].isin(bezug_values(study)))]["Datei"].tolist()
 if _no_schema:
+    _kz = ", ".join(sorted({k for w in study["bezug_werte"] for k in w["kuerzel"]} | {"mixed"}))
     st.warning(f"**{len(_no_schema)} Datei(en) folgen nicht dem Schema "
-               f"Markt_Quelle_Bezug_Nummer** (Bezug = airbus/boeing/mixed) — Markt/Bezug bitte "
-               f"in der Tabelle nachtragen: " + ", ".join(_no_schema[:8])
+               f"Markt_Quelle_Bezug_Nummer** (Bezug-Kürzel laut Setup: {_kz}) — Markt/Bezug "
+               f"bitte in der Tabelle nachtragen oder Kürzel im Setup ergänzen: "
+               + ", ".join(_no_schema[:8])
                + (" …" if len(_no_schema) > 8 else ""))
 # Wie viel der Diskussion ist überhaupt im Material? (YouTube zeigt z. B. "10.253 Kommentare")
 _cov = [(r["Datei"], r["Kommentare"], int(r["Von Seite angegeben"])) for _, r in pf_df.iterrows()
@@ -5367,7 +5632,7 @@ edited = st.data_editor(
     disabled=["Datei", "Status", "Kommentare", "Herkunft", "Konfidenz", "Strategie",
               "Plattform", "Ø Zeichen", "Max Zeichen", "Warnungen", "Von Seite angegeben"],
     column_config={
-        "Bezug": st.column_config.SelectboxColumn(options=BEZUG_VALUES),
+        "Bezug": st.column_config.SelectboxColumn(options=bezug_values(study)),
         "Community": st.column_config.TextColumn(help="Gruppierungsebene für 'N pro Community'"),
         "URL": st.column_config.TextColumn(width="medium"),
     })
@@ -5377,7 +5642,8 @@ for _, r in edited.iterrows():
         m["community"] = safe_str(r["Community"]) or "Unbekannt"
         m["markt"] = safe_str(r["Markt"])
         m["forum"] = safe_str(r["Quelle"])
-        m["bezug"] = safe_str(r["Bezug"])
+        if safe_str(r["Bezug"]) != resolve_bezug(m.get("bezug_token", ""), study):
+            m["bezug_manual"] = safe_str(r["Bezug"])
         m["thread_titel"] = safe_str(r["Thread-Titel"])
         m["url"] = safe_str(r["URL"])
         m["abrufdatum"] = safe_str(r["Abrufdatum"])
@@ -5470,7 +5736,9 @@ if st.button("Korpus erzeugen", type="primary"):
         ex = SS["extractions"].get(name, {})
         file_results.append({"name": name, "community": m["community"],
                              "markt": m.get("markt", ""), "forum": m.get("forum", ""),
-                             "bezug": m.get("bezug", ""), "thread_nr": m.get("thread_nr", ""),
+                             "bezug": m.get("bezug_manual") or resolve_bezug(
+                                 m.get("bezug_token", ""), study),
+                             "thread_nr": m.get("thread_nr", ""),
                              "plattform": m["plattform"] or ex.get("platform", ""),
                              "thread_titel": m["thread_titel"] or ex.get("thread_title", ""),
                              "url": m["url"] or ex.get("url", ""),
@@ -5550,79 +5818,115 @@ if "Markt-übergreifende Nutzer" in _us and len(_us["Markt-übergreifende Nutzer
     st.info(f"{len(_us['Markt-übergreifende Nutzer'])} Nutzer schreiben in mehr als einem "
             f"Markt. Beim Marktvergleich mitdenken: Dieselbe Stimme zählt dann in beiden.")
 _stamp = datetime.now().strftime("%Y%m%d")
-_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_str(p_name) or "netnography")[:40]
+_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_str(p_name) or safe_str(study["thema"])[:30]
+               or "netnography")[:40].strip("_")
 st.download_button("Nutzer-Statistik als Excel", frames_to_xlsx(_us),
                    file_name=f"{_proj}_nutzerstatistik_{_stamp}.xlsx",
                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # ── Vorsortierung ───────────────────────────────────────────────────────────
 sub_step("Themen-Vorsortierung (Funnel)",
-         "KI sortiert vor: PX-relevant? Bezug je Kommentar? Welche Themen? Kodiert wird danach "
-         "im Qual Coding Tool — je Thema.")
-SS.setdefault("px_taxonomy", pd.DataFrame(DEFAULT_PX_TAXONOMY, columns=["Thema", "Beschreibung"]))
-with st.expander("Themen-Raster bearbeiten (vor dem Lauf festlegen)", expanded=_presort is None):
+         "KI sortiert vor: relevant? Bezug je Kommentar? Oberthemen, Forschungsfragen, "
+         "Zusatzspalten. Kodiert wird danach im Qual Coding Tool — je Tab.")
+_cfg_ps = resolve_llm_cfg()
+with st.expander("Themenraster (Oberthemen = Tabs im Export)", expanded=_presort is None):
     st.caption("Das Raster ist der Trichter, nicht das Codebuch: grob genug, dass jedes Thema "
                "genug Material bekommt, fein genug, dass die Kodierung danach in die Tiefe geht. "
-               "Die Beschreibung steuert die Zuordnung — konkrete Beispiele helfen der KI am meisten.")
-    _tax_df = st.data_editor(SS["px_taxonomy"], num_rows="dynamic", use_container_width=True,
-                             hide_index=True, key="px_tax_editor")
-_taxonomy = [(safe_str(r["Thema"]), safe_str(r["Beschreibung"])) for _, r in _tax_df.iterrows()
-             if safe_str(r["Thema"])]
+               "Merkmale wie Motiv oder Valenz gehören in die Zusatzspalten (Schritt 0), "
+               "nicht ins Raster.")
+    if st.button("Raster vorschlagen (KI, aus Thema + Fragen + Stichprobe)",
+                 disabled=not (study["thema"] or study["fragen"])):
+        _tlog = RunLog()
+        _sug = suggest_themes(study, corpus, _cfg_ps, _tlog)
+        if _sug:
+            SS["study_src"] = {**SS["study_src"], "themen": _sug}
+            SS["study_ver"] += 1
+            st.rerun()
+        else:
+            st.error("Kein Vorschlag: " + " | ".join(e["detail"][:200] for e in _tlog.events))
+    _th = st.data_editor(
+        pd.DataFrame(SS["study_src"].get("themen") or [], columns=["thema", "beschreibung"]),
+        num_rows="dynamic", use_container_width=True, hide_index=True,
+        key=f"st_th_{SS['study_ver']}",
+        column_config={"thema": st.column_config.TextColumn("Oberthema"),
+                       "beschreibung": st.column_config.TextColumn("Was gehört dazu? (Beispiele)",
+                                                                   width="large")})
+    SS["study_src"]["themen"] = [r for r in _th.to_dict("records") if safe_str(r.get("thema"))]
+study = normalize_study({**_study_raw, "themen": SS["study_src"]["themen"]})
+SS["study"] = study
+
 _n_ok = int((corpus["qualitaet"] == "ok").sum())
 _n_jobs = sum(math.ceil(n / PRESORT_BATCH) for n in
               corpus[corpus["qualitaet"] == "ok"].groupby("datei").size())
-_cfg_ps = resolve_llm_cfg()
-_est = _n_jobs * estimate_cost_eur(_cfg_ps, 1500 + 120 * PRESORT_BATCH,
-                                   _reasoning_budget(90 * PRESORT_BATCH, _cfg_ps.get("reasoning_effort"))
-                                   if is_reasoning_model(_cfg_ps) else 90 * PRESORT_BATCH)
+_out_tok = (90 + 25 * len(study["felder"])) * PRESORT_BATCH
+_est = _n_jobs * estimate_cost_eur(
+    _cfg_ps, 2000 + 120 * PRESORT_BATCH,
+    _reasoning_budget(_out_tok, _cfg_ps.get("reasoning_effort")) if is_reasoning_model(_cfg_ps)
+    else _out_tok)
+_missing = [x for x, ok in [("Thema oder Forschungsfragen (Schritt 0)", study["thema"] or study["fragen"]),
+                            ("Themenraster", study["themen"])] if not ok]
 pc1, pc2 = st.columns([1, 2])
-if pc1.button("Vorsortierung starten", type="primary", disabled=not _taxonomy or not _n_ok):
+if pc1.button("Vorsortierung starten", type="primary", disabled=bool(_missing) or not _n_ok):
     if not _cfg_ps.get("api_key"):
         st.error("Kein API-Key gefunden.")
     else:
-        SS["px_taxonomy"] = _tax_df
         _plog = RunLog()
         _bar, _st = st.progress(0.0), st.empty()
         SS["presort"] = presort_comments(
-            corpus, _taxonomy, _cfg_ps, _plog, use_cache=use_cache,
+            corpus, study, _cfg_ps, _plog, use_cache=use_cache,
             progress=lambda a, b, m: (_bar.progress(a / max(1, b)), _st.info(m)))
-        SS["presort_log"], SS["presort_taxonomy"] = _plog, _taxonomy
+        SS["presort_log"], SS["presort_study"] = _plog, _copy.deepcopy(study)
         st.rerun()
-pc2.caption(f"{_n_ok} Beiträge in {_n_jobs} Paketen (je Quelle gebündelt, damit der "
-            f"Thread-Kontext mitläuft) · grob ~{_est:.2f} € ohne Cache-Treffer.")
+pc2.caption((f"Fehlt noch: {', '.join(_missing)}. " if _missing else "")
+            + f"{_n_ok} Beiträge in {_n_jobs} Paketen (je Quelle gebündelt, damit der "
+              f"Thread-Kontext mitläuft) · grob ~{_est:.2f} € ohne Cache-Treffer.")
 
 if _presort is not None:
     _plog = SS.get("presort_log")
-    _tnames = [t for t, _ in SS.get("presort_taxonomy", _taxonomy)]
-    if [t for t, _ in _taxonomy] != _tnames:
-        st.warning("Das Themen-Raster wurde nach dem Lauf geändert — Vorsortierung neu starten, "
-                   "sonst passt der Export nicht zum Raster.")
-    _px = _presort[_presort["px_relevant"]]
+    _ps_study = SS.get("presort_study") or study
+    if ([t["thema"] for t in _ps_study["themen"]] != [t["thema"] for t in study["themen"]]
+            or [f["feld"] for f in _ps_study["felder"]] != [f["feld"] for f in study["felder"]]
+            or _ps_study["fragen"] != study["fragen"]):
+        st.warning("Raster, Fragen oder Zusatzspalten wurden nach dem Lauf geändert — "
+                   "Vorsortierung neu starten, sonst passt der Export nicht zum Setup.")
+    _rel = _presort[_presort["relevant"]]
     v1, v2, v3, v4 = st.columns(4)
-    v1.metric("PX-relevant", f"{len(_px)} von {len(_presort)}")
-    v2.metric("Bezug je Kommentar geklärt",
-              int((_presort["bezug_kommentar"] != "Unklar").sum()))
-    v3.metric("Ohne Thema (PX)", int((_px["themen"].apply(len) == 0).sum()))
+    v1.metric("Relevant", f"{len(_rel)} von {len(_presort)}")
+    v2.metric("Bezug je Kommentar geklärt", int((_presort["bezug_kommentar"] != UNKLAR).sum()))
+    v3.metric("Relevant, ohne Thema", int((_rel["themen"].apply(len) == 0).sum()))
     v4.metric("Nicht klassifiziert", int((_presort["status"] != "ok").sum()))
-    st.dataframe(presort_overview(corpus, _presort, _tnames), use_container_width=True,
+    st.dataframe(presort_overview(corpus, _presort, _ps_study), use_container_width=True,
                  hide_index=True)
-    # Wechsel des Bezugs gegenüber der Datei sichtbar machen — das ist der Mehrwert
+    if _ps_study["fragen"]:
+        st.caption("Beiträge je Forschungsfrage: " + " · ".join(
+            f"F{i}: {int(_rel['fragen'].apply(lambda x, i=i: i in x).sum())}"
+            for i in range(1, len(_ps_study["fragen"]) + 1)))
+    _fv = [f for f in _ps_study["felder"] if f["werte"]]
+    if _fv:
+        _fr = pd.DataFrame([{"Spalte": f["feld"], **{
+            w: int(_rel["felder"].apply(lambda d, f=f, w=w: d.get(f["feld"]) == w).sum())
+            for w in f["werte"]}, "leer": int(_rel["felder"].apply(
+                lambda d, f=f: not d.get(f["feld"])).sum())} for f in _fv]).fillna("")
+        with st.expander("Zusatzspalten — Verteilung"):
+            st.dataframe(_fr, use_container_width=True, hide_index=True)
     _mm = corpus.merge(_presort, on="kommentar_id")
-    _mix = _mm[_mm["bezug"] == "Mixed"]
+    _mix = _mm[_mm["bezug"] == MIXED]
     if len(_mix):
-        st.caption("In den 'mixed'-Quellen bezieht sich ein Beitrag auf: " + ", ".join(
+        st.caption(f"In den 'mixed'-Quellen bezieht sich ein Beitrag auf: " + ", ".join(
             f"{k} {v}" for k, v in _mix["bezug_kommentar"].value_counts().items())
             + " — deshalb wird der Bezug pro Kommentar bestimmt, nicht pro Datei.")
     with st.expander("Stichprobe prüfen (Pflicht vor dem Export)"):
         _smp = _mm.sample(min(25, len(_mm)), random_state=1) if len(_mm) else _mm
-        st.dataframe(pd.DataFrame({
-            "ID": _smp["kommentar_id"], "PX": _smp["px_relevant"],
-            "Bezug": _smp["bezug_kommentar"], "Themen": _smp["themen"].apply(" | ".join),
-            "Klasse": _smp["kabinenklasse"], "Airline": _smp["airline"],
-            "Text": _smp["text"].str[:300]}), use_container_width=True, hide_index=True)
-    with st.expander("Ausgefilterte Beiträge (nicht PX)"):
-        _nopx = _mm[~_mm["px_relevant"]]
-        st.dataframe(_nopx[["kommentar_id", "markt", "forum", "text"]].head(300),
+        _sv = pd.DataFrame({"ID": _smp["kommentar_id"], "Relevant": _smp["relevant"],
+                            "Bezug": _smp["bezug_kommentar"],
+                            "Themen": _smp["themen"].apply(" | ".join),
+                            "Fragen": _smp["fragen"].apply(lambda x: ", ".join(f"F{i}" for i in x))})
+        for f in _ps_study["felder"]:
+            _sv[f["feld"]] = _smp["felder"].apply(lambda d, f=f: d.get(f["feld"], "")).values
+        _sv["Text"] = _smp["text"].str[:300].values
+        st.dataframe(_sv, use_container_width=True, hide_index=True)
+    with st.expander("Ausgefilterte Beiträge (nicht relevant)"):
+        st.dataframe(_mm[~_mm["relevant"]][["kommentar_id", "markt", "forum", "text"]].head(300),
                      use_container_width=True, hide_index=True)
     if _plog is not None and _plog.events:
         with st.expander(f"Fail-Loud-Log Vorsortierung ({len(_plog.events)})"):
@@ -5630,73 +5934,82 @@ if _presort is not None:
 
 # ── Export ──────────────────────────────────────────────────────────────────
 sub_step("Export für das Qual Coding Tool",
-         "Ein Kommentar je Zeile mit Markt, Quelle, Link, Bezug, Thema, Nutzer — "
-         "je Thema eine Datei, damit die Kodierung in die Tiefe geht.")
-ex1, ex2, ex3 = st.columns([1.3, 1.3, 1])
-_split_opts = (["Je Thema (eine Datei pro Thema)"] if _presort is not None else []) + \
-              ["Gesamtdokument", "Je Markt (eine Datei pro Markt)"]
-ce_split = ex1.radio("Aufteilung", _split_opts, key="ce_split")
+         "Eine Excel-Datei: Übersicht + ein Tab je Oberthema (oder je Forschungsfrage). "
+         "Jeden Tab einzeln ins Coding Tool laden.")
+_ps_study = SS.get("presort_study") or study
+_split_opts = (["Ein Tab je Oberthema", "Ein Tab je Forschungsfrage"] if _presort is not None
+               else []) + ["Gesamt (ein Tab)", "Ein Tab je Markt"]
+ex1, ex2, ex3 = st.columns([1.2, 1.4, 1])
+ce_split = ex1.radio("Aufteilung", _split_opts, key=f"ce_split_{_presort is not None}")
+_bn = _ps_study["bezug_name"]
 ce_layout = ex2.radio("Layout", ["Lang: 1 Kommentar = 1 Zeile (empfohlen)",
-                                 "Breit: Spalten Airbus | Boeing | Mixed"], key="ce_layout",
-                      help="Breit lässt sich lesen, aber nicht auswerten: eine Zeile enthält "
-                           "dann drei fremde Kommentare, Markt und Nutzer hängen nicht mehr an "
-                           "der Zelle. Das Coding Tool kann jede Spalte einzeln kodieren — dann "
-                           "aber mit drei verschiedenen Codebüchern.")
-ce_only_px = ex3.checkbox("Nur PX-relevante", value=True, disabled=_presort is None,
-                          help="Erst nach der Vorsortierung verfügbar.")
-_long = build_export_long(corpus, _presort, klarname=ce_klar, only_px=ce_only_px)
+                                 f"Breit: eine Spalte je {_bn}"], key="ce_layout",
+                      help="Breit lässt sich lesen, aber schlecht auswerten: eine Zeile enthält "
+                           "dann mehrere fremde Kommentare, Markt und Zusatzspalten hängen nicht "
+                           "mehr an der Zelle. Kodiert man die Spalten einzeln, entstehen "
+                           "verschiedene Codebücher, die man nicht vergleichen kann.")
+ce_only_rel = ex3.checkbox("Nur relevante", value=True, disabled=_presort is None,
+                           help="Erst nach der Vorsortierung verfügbar.")
+_filters = {}
+if _presort is not None and [f for f in _ps_study["felder"] if f["werte"]]:
+    with st.expander("Filter nach Zusatzspalten (z. B. nur belegte Flugerfahrung)"):
+        for f in [f for f in _ps_study["felder"] if f["werte"]]:
+            _filters[f["feld"]] = st.multiselect(f["feld"], f["werte"], key=f"flt_{f['feld']}",
+                                                 help="Leer = kein Filter")
+_long = build_export_long(corpus, _presort, _ps_study, klarname=ce_klar,
+                          only_relevant=ce_only_rel, filters=_filters)
 _wide = ce_layout.startswith("Breit")
 
 
 def _shape(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.drop(columns=["_themen_liste"], errors="ignore")
-    return to_wide_layout(df) if _wide else df
+    df = _drop_helpers(df)
+    return to_wide_layout(df, _ps_study) if _wide else df
 
 
 if _long.empty:
-    st.warning("Keine Kommentare für den Export.")
+    st.warning("Keine Kommentare für den Export (Filter prüfen).")
 else:
     import zipfile
-    if ce_split.startswith("Je Thema"):
-        _tn = [t for t, _ in SS.get("presort_taxonomy", _taxonomy)]
-        _parts = export_by_theme(_long, _tn)
-    elif ce_split.startswith("Je Markt"):
-        _parts = {mk: _long[_long["Market"] == mk].reset_index(drop=True)
+    if ce_split == "Ein Tab je Oberthema":
+        _parts, _label = export_by_theme(_long, [t["thema"] for t in _ps_study["themen"]]), "Tab"
+    elif ce_split == "Ein Tab je Forschungsfrage":
+        _parts, _label = export_by_question(_long, _ps_study["fragen"]), "Tab"
+    elif ce_split == "Ein Tab je Markt":
+        _parts = {mk: _drop_helpers(_long[_long["Market"] == mk])
                   for mk in sorted(_long["Market"].unique())}
+        _label = "Tab"
     else:
-        _parts = {"Gesamt": _long}
-    _files = {}
-    for k, df in _parts.items():
-        _safe = re.sub(r"[^A-Za-z0-9_-]+", "_", k)[:40].strip("_") or "Teil"
-        _files[k] = (f"{_proj}_{_safe}_{_stamp}.xlsx",
-                     frames_to_xlsx({"Aussagen": _shape(df)}), len(df))
-    if len(_files) == 1:
-        (fn, data, n), = _files.values()
-        st.download_button(f"Excel herunterladen ({n} Aussagen)", data, file_name=fn,
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           type="primary")
-    else:
-        _zbuf = io.BytesIO()
-        with zipfile.ZipFile(_zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for fn, data, _n in _files.values():
-                zf.writestr(fn, data)
-            # Alles in einer Arbeitsmappe, je Teil ein Blatt — zum Querlesen
-            zf.writestr(f"{_proj}_alle_teile_{_stamp}.xlsx",
-                        frames_to_xlsx({k: _shape(v) for k, v in _parts.items()}))
-        st.download_button(f"Alle {len(_files)} Dateien als ZIP", _zbuf.getvalue(),
-                           file_name=f"{_proj}_coding_export_{_stamp}.zip",
-                           mime="application/zip", type="primary")
-        _cols = st.columns(min(4, len(_files)))
-        for i, (k, (fn, data, n)) in enumerate(_files.items()):
-            _cols[i % len(_cols)].download_button(
-                f"{k} ({n})", data, file_name=fn, key=f"ce_dl_{i}",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    if ce_split.startswith("Je Thema"):
-        _multi = int((_long["_themen_liste"].apply(len) > 1).sum())
+        _parts, _label = {"Aussagen": _drop_helpers(_long)}, "Tab"
+    _sheets = {"Übersicht": overview_sheet(_parts, _ps_study, _label)} if len(_parts) > 1 else {}
+    _sheets.update({k: (to_wide_layout(v, _ps_study) if _wide else v) for k, v in _parts.items()})
+    _tag = {"Ein Tab je Oberthema": "themen", "Ein Tab je Forschungsfrage": "fragen",
+            "Ein Tab je Markt": "maerkte"}.get(ce_split, "gesamt")
+    st.download_button(f"Excel herunterladen ({len(_long)} Aussagen, {len(_parts)} Tab"
+                       f"{'s' if len(_parts) != 1 else ''})", frames_to_xlsx(_sheets),
+                       file_name=f"{_proj}_coding_{_tag}_{_stamp}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       type="primary")
+    if len(_parts) > 1:
+        st.caption("Tabs: " + " · ".join(f"{k} ({len(v)})" for k, v in _parts.items()))
+        with st.expander("Stattdessen: je Tab eine eigene Datei (ZIP)"):
+            st.caption("Falls das Coding Tool nur das erste Blatt einer Excel liest.")
+            _zbuf = io.BytesIO()
+            with zipfile.ZipFile(_zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for k, v in _parts.items():
+                    _safe = re.sub(r"[^A-Za-z0-9_-]+", "_", k)[:40].strip("_") or "Teil"
+                    zf.writestr(f"{_proj}_{_safe}_{_stamp}.xlsx",
+                                frames_to_xlsx({"Aussagen": to_wide_layout(v, _ps_study)
+                                                if _wide else v}))
+            st.download_button(f"{len(_parts)} Dateien als ZIP", _zbuf.getvalue(),
+                               file_name=f"{_proj}_coding_{_tag}_einzeln_{_stamp}.zip",
+                               mime="application/zip")
+    if ce_split in ("Ein Tab je Oberthema", "Ein Tab je Forschungsfrage"):
+        _col = "_themen_liste" if ce_split == "Ein Tab je Oberthema" else "_fragen_liste"
+        _multi = int((_long[_col].apply(len) > 1).sum())
         if _multi:
-            st.caption(f"{_multi} Kommentare sprechen mehrere Themen an und stehen deshalb in "
-                       f"mehreren Dateien (Spalte 'Themen' zeigt wo). Beim Auszählen über Themen "
-                       f"hinweg nach Kommentar-ID deduplizieren.")
+            st.caption(f"{_multi} Kommentare gehören zu mehreren Tabs und stehen deshalb mehrfach "
+                       f"in der Datei. Beim Auszählen über Tabs hinweg nach Kommentar-ID "
+                       f"deduplizieren.")
     with st.expander("Vorschau"):
         st.dataframe(_shape(_long).head(50), use_container_width=True, hide_index=True)
 
@@ -5714,20 +6027,13 @@ modus = st.radio(
          "Gerichtet allein ist blind für alles, was du nicht vorher wusstest — "
          "und das ist bei Netnographie meistens der eigentliche Ertrag.")
 
-kontext_txt = st.text_area(
-    "Studienkontext", height=90,
-    placeholder="Kategorie, Marke, Zielgruppe, Anlass der Studie. Je konkreter, desto "
-                "trennschärfer die Codes.")
-
-col_f, col_t = st.columns(2)
-with col_f:
-    fragen_raw = st.text_area("Forschungsfragen (eine pro Zeile)", height=120,
-                              placeholder="Welche Barrieren nennen Nutzer:innen beim Umstieg?\n"
-                                          "Wie wird der Preis bewertet?")
-with col_t:
-    themen_raw = st.text_area("Vorgegebene Themen (eine pro Zeile, optional)", height=120,
-                              placeholder="Preis-Leistung\nBedienbarkeit\nService")
-fragen = [l.strip() for l in (fragen_raw or "").splitlines() if l.strip()]
+kontext_txt = "\n".join(x for x in [study["thema"], study["kontext"]] if x)
+fragen = list(study["fragen"])
+st.caption("Studienkontext und Forschungsfragen kommen aus Schritt 0"
+           + (f" ({len(fragen)} Fragen)." if fragen else " — dort sind noch keine eingetragen."))
+themen_raw = st.text_area("Vorgegebene Themen (eine pro Zeile, optional)", height=100,
+                          value="\n".join(t["thema"] for t in study["themen"]),
+                          help="Vorbelegt mit dem Themenraster aus der Vorsortierung.")
 vorgabe_themen = [l.strip() for l in (themen_raw or "").splitlines() if l.strip()]
 
 if modus.startswith("Gerichtet") and not (fragen or vorgabe_themen):
