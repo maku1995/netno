@@ -3751,6 +3751,9 @@ def source_register(corpus: pd.DataFrame, file_results: List[dict]) -> pd.DataFr
 # Oberthemen? Zu welchen Forschungsfragen trägt er bei? Und die Zusatzspalten aus dem
 # Setup (z. B. Airline, Klasse, Motiv). Kodiert wird danach im Qual Coding Tool — je Tab.
 PRESORT_BATCH = 15
+PRESORT_WORKERS_DEFAULT = 12        # parallele Anfragen; 429 (Rate-Limit) wird mit Backoff abgefangen
+PRESORT_EFFORT_DEFAULT = "none"     # Vorsortieren ist Klassifizieren, kein Abwägen: ohne Reasoning
+                                    # 3–5× schneller; bei Bedarf in der UI auf "low" stellen
 
 SYSTEM_PRESORT = (
     "You pre-sort online comments for a qualitative netnography study. You classify, you never "
@@ -3945,22 +3948,32 @@ def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
             jobs.append((rows[i:i + PRESORT_BATCH], ctx))
 
     results: Dict[str, dict] = {}
-    done = 0
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futs = [pool.submit(run_chunk, rows, ctx) for rows, ctx in jobs]
-        for fut in as_completed(futs):
-            try:
-                results.update(fut.result())
-            except Exception as e:
-                log.add("Vorsortierung", "API_ERROR", str(e)[:400])
-            done += 1
-            if progress:
-                progress(done, len(jobs), f"Vorsortierung: {done}/{len(jobs)} Pakete")
+    t0 = time.time()
 
-    # Reparatur: Fehlende einzeln nachholen
-    for _, r in work[~work["kommentar_id"].isin(results.keys())].iterrows():
-        results.update(run_chunk([dict(r, parent=parent_text(r))],
-                                 {"titel": safe_str(r["thread_titel"]), "bezug": safe_str(r["bezug"])}))
+    def _run_all(job_list, label):
+        done = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futs = [pool.submit(run_chunk, rows, ctx) for rows, ctx in job_list]
+            for fut in as_completed(futs):
+                try:
+                    results.update(fut.result())
+                except Exception as e:
+                    log.add("Vorsortierung", "API_ERROR", str(e)[:400])
+                done += 1
+                if progress:
+                    el = time.time() - t0
+                    rest = el / done * (len(job_list) - done)
+                    progress(done, len(job_list),
+                             f"{label}: {done}/{len(job_list)} Pakete · {el / 60:.1f} min vergangen"
+                             f" · noch ca. {rest / 60:.1f} min")
+
+    _run_all(jobs, "Vorsortierung")
+    # Reparatur: Fehlende einzeln nachholen — ebenfalls parallel
+    missing = work[~work["kommentar_id"].isin(results.keys())]
+    if len(missing):
+        _run_all([([dict(r, parent=parent_text(r))],
+                   {"titel": safe_str(r["thread_titel"]), "bezug": safe_str(r["bezug"])})
+                  for _, r in missing.iterrows()], "Nachreparatur einzeln")
 
     rows = []
     for cid in work["kommentar_id"]:
@@ -6166,6 +6179,23 @@ with st.expander("Themenraster (Oberthemen = Tabs im Export)", expanded=_presort
 study = normalize_study({**_study_raw, "themen": SS["study_src"]["themen"]})
 SS["study"] = study
 
+with st.expander("Tempo-Einstellungen", expanded=False):
+    tc1, tc2 = st.columns(2)
+    _ps_effort = tc1.selectbox(
+        "Denkaufwand (Reasoning)", ["none", "low", "medium"],
+        index=["none", "low", "medium"].index(PRESORT_EFFORT_DEFAULT), key="ps_effort",
+        help="'none' = schnell und günstig, reicht für Relevanz/Themen/Spalten meist aus. "
+             "'low' ist spürbar langsamer; lohnt sich nur, wenn die Stichprobenprüfung unten "
+             "zu viele Fehlzuordnungen zeigt.")
+    _ps_workers = tc2.slider(
+        "Parallele Anfragen", 1, 32, PRESORT_WORKERS_DEFAULT, key="ps_workers",
+        help="Mehr = schneller, bis das Rate-Limit des Azure-Deployments (Tokens pro Minute) "
+             "greift. Dann bremst das Tool automatisch (HTTP 429 → warten, wiederholen). "
+             "Viele 429-Meldungen im Log = Wert senken oder Quote im Azure-Portal erhöhen.")
+    st.caption("Abbrechen ist unkritisch: Jedes fertige Paket liegt im Prompt-Cache. Ein "
+               "Neustart überspringt es und kostet nichts.")
+_cfg_ps = {**_cfg_ps, "reasoning_effort": _ps_effort}
+
 _n_ok = int((corpus["qualitaet"] == "ok").sum())
 _n_jobs = sum(math.ceil(n / PRESORT_BATCH) for n in
               corpus[corpus["qualitaet"] == "ok"].groupby("datei").size())
@@ -6184,7 +6214,7 @@ if pc1.button("Vorsortierung starten", type="primary", disabled=bool(_missing) o
         _plog = RunLog()
         _bar, _st = st.progress(0.0), st.empty()
         SS["presort"] = presort_comments(
-            corpus, study, _cfg_ps, _plog, use_cache=use_cache,
+            corpus, study, _cfg_ps, _plog, use_cache=use_cache, workers=_ps_workers,
             progress=lambda a, b, m: (_bar.progress(a / max(1, b)), _st.info(m)))
         SS["presort_log"], SS["presort_study"] = _plog, _copy.deepcopy(study)
         st.rerun()
