@@ -1146,9 +1146,19 @@ PLATFORM_SIGNATURES = [
 ]
 
 
+# Der Text ist beim Einlesen schon dekodiert. Eine stehengebliebene Angabe wie
+# <meta charset="windows-1252"> oder <?xml encoding=…?> lässt libxml2 mitten im
+# Dokument umschalten ("encoding error : input conversion failed") – je nach
+# Version bricht der Parser dann ab und der Rest der Seite fehlt.
+_ENC_DECL_RE = re.compile(r'(<\?xml[^>]*?\sencoding\s*=\s*["\']|<meta\b[^>]*?charset\s*=\s*["\']?)'
+                          r'[\w.:-]+', re.I)
+
+
 def _soup(html_text: str):
     if not HAS_BS4:
         raise RuntimeError("BeautifulSoup4 ist nicht installiert (pip install beautifulsoup4 lxml).")
+    if isinstance(html_text, str):
+        html_text = _ENC_DECL_RE.sub(r"\1utf-8", html_text)
     return BeautifulSoup(html_text, BS_PARSER)
 
 
@@ -7141,7 +7151,7 @@ with st.expander("Studien-Setup", expanded=not (_src.get("thema") or _src.get("f
                         key=f"st_bn_{_v}", placeholder="z. B. Flugzeugmodell, Marke, Produkt")
     _bw = st.data_editor(
         pd.DataFrame(_src.get("bezug_werte") or [], columns=["wert", "kuerzel", "merkmale"]),
-        num_rows="dynamic", use_container_width=True, hide_index=True, key=f"st_bw_{_v}",
+        num_rows="dynamic", width="stretch", hide_index=True, key=f"st_bw_{_v}",
         column_config={"wert": st.column_config.TextColumn("Wert (Spaltenname im Export)"),
                        "kuerzel": st.column_config.TextColumn("Kürzel im Dateinamen (Komma)"),
                        "merkmale": st.column_config.TextColumn("Woran erkennt man ihn im Text?")})
@@ -7151,7 +7161,7 @@ with st.expander("Studien-Setup", expanded=not (_src.get("thema") or _src.get("f
         pd.DataFrame([{**f, "werte": ", ".join(f["werte"]) if isinstance(f.get("werte"), list)
                        else safe_str(f.get("werte"))} for f in (_src.get("felder") or [])],
                      columns=["feld", "beschreibung", "werte"]),
-        num_rows="dynamic", use_container_width=True, hide_index=True, key=f"st_fe_{_v}",
+        num_rows="dynamic", width="stretch", hide_index=True, key=f"st_fe_{_v}",
         column_config={"feld": st.column_config.TextColumn("Spalte"),
                        "beschreibung": st.column_config.TextColumn("Was soll drinstehen?",
                                                                    width="large"),
@@ -7378,8 +7388,8 @@ for name, f in SS["files"].items():
         status = "LEER"
     elif ex.get("confidence", 0) < 0.5:
         status = "PRUEFEN"
-    elif n < 3:
-        status = "sehr wenig"
+    elif n < 3 and not f.get("transcript") and ex.get("platform") != "TXT-Export":
+        status = "sehr wenig"           # kurze Transkripte/Freitexte sind kein Problem
     # einmal je Extraktion prüfen statt bei jedem Klick (bei 300 Dateien sonst ~20 s je Rerun)
     if "_shell" not in ex and name in SS["extractions"]:
         ex["_shell"] = (False, []) if "table_records" in f else detect_js_shell(f["html"], n)
@@ -7408,9 +7418,43 @@ for name, f in SS["files"].items():
     })
 pf_df = pd.DataFrame(pf_rows)
 
-# Doppelt gespeicherte Diskussionen (verschiedene Researcher, verschiedene Dateinamen)
-_dups = find_duplicate_files(SS["files"], SS["extractions"], SS["file_meta"]) \
+# ── Was jetzt? — Prioritäten statt Warnungsflut (bei Hunderten Dateien sonst unübersichtlich)
+_pf_status = pf_df["Status"].value_counts().to_dict() if len(pf_df) else {}
+_dups_preview = find_duplicate_files(SS["files"], SS["extractions"], SS["file_meta"]) \
     if SS["extractions"] else []
+_dup_names = {d["Datei"] for d in _dups_preview}
+_empty = [d for d in pf_df.loc[pf_df["Status"] == "LEER", "Datei"].tolist() if d not in _dup_names]
+_ns_preview = pf_df[(pf_df["Markt"] == "") | (~pf_df["Bezug"].isin(bezug_values(study)))]["Datei"].tolist() \
+    if len(pf_df) else []
+if SS["extractions"]:
+    _todo_lines = []
+    if _dup_names:
+        _todo_lines.append(f"**{len(_dup_names)} Doppel entfernen** — roter Kasten direkt unten, Button klicken.")
+    if _empty:
+        _todo_lines.append(f"**{len(_empty)} leere Datei(en)** (0 Kommentare): neu speichern oder entfernen "
+                           f"(Button unten). Grund steht in der Tabelle unter 'Warnungen'.")
+    _rest = {k: v for k, v in _pf_status.items() if k not in ("ok", "LEER")}
+    if _rest:
+        _todo_lines.append("**Stichprobe prüfen:** " + ", ".join(f"{v} × {k}" for k, v in _rest.items())
+                           + " — in der Tabelle 'Nur Dateien mit Handlungsbedarf' anhaken; "
+                             "Vorschau über '🔧 Einzelne Datei nachbessern'.")
+    if _ns_preview:
+        _todo_lines.append(f"**{len(_ns_preview)} Datei(en) ohne Markt/Bezug:** in der Tabelle "
+                           f"(Spalten Markt, Bezug) nachtragen.")
+    st.info("**Was jetzt?** Keine der Meldungen blockiert den Ablauf.\n\n"
+            + "\n".join(f"{i}. {t}" for i, t in enumerate(_todo_lines, 1))
+            + ("\n\n" if _todo_lines else "")
+            + "**Danach:** ganz nach unten scrollen zu **Schritt 3 → 'Korpus erzeugen'**. "
+              "Ohne Korpus erscheinen die weiteren Schritte (Vorsortierung, Export) nicht.")
+    if _empty and st.button(f"{len(_empty)} leere Datei(en) entfernen", key="drop_empty"):
+        for d in _empty:
+            for k in ("files", "file_meta", "extractions"):
+                SS[k].pop(d, None)
+        SS["corpus"], SS["results"] = None, None
+        st.rerun()
+
+# Doppelt gespeicherte Diskussionen (verschiedene Researcher, verschiedene Dateinamen)
+_dups = _dups_preview
 if _dups:
     st.error(f"**{len(_dups)} Datei(en) sind Doppel einer anderen Datei.** Sie würden Quellen, "
              f"Kommentare und Nutzer doppelt zählen. Behalten wird jeweils die Datei mit mehr "
@@ -7536,8 +7580,11 @@ st.caption("Erkannte Märkte: " + (", ".join(
     f"{k} ({v})" for k, v in pf_df["Bezug"].replace("", "—").value_counts().items()))
     + " — Schreibvarianten hier prüfen, jede Variante zählt als eigene Gruppe.")
 
+_only_bad = st.checkbox("Nur Dateien mit Handlungsbedarf anzeigen", key="pf_only_bad",
+                        help="Status nicht 'ok' oder Markt/Bezug fehlt")
+_pf_view = pf_df[(pf_df["Status"] != "ok") | pf_df["Datei"].isin(_no_schema)] if _only_bad else pf_df
 edited = st.data_editor(
-    pf_df, use_container_width=True, hide_index=True, key="pf_editor",
+    _pf_view, width="stretch", hide_index=True, key=f"pf_editor_{int(_only_bad)}",
     disabled=["Datei", "Status", "Kommentare", "Herkunft", "Konfidenz", "Strategie",
               "Plattform", "Ø Zeichen", "Max Zeichen", "Warnungen", "Von Seite angegeben"],
     column_config={
@@ -7705,11 +7752,11 @@ with st.expander("📋 Korpus ansehen / Ausschlüsse prüfen"):
     with tab_ok:
         st.dataframe(corpus[corpus["qualitaet"] == "ok"][
             ["kommentar_id", "community", "autor_pseudonym", "datum", "sprache",
-             "woerter", "text"]].head(300), use_container_width=True, hide_index=True)
+             "woerter", "text"]].head(300), width="stretch", hide_index=True)
     with tab_ex:
         st.dataframe(corpus[corpus["qualitaet"] != "ok"][
             ["kommentar_id", "community", "ausschlussgrund", "woerter", "text"]].head(300),
-            use_container_width=True, hide_index=True)
+            width="stretch", hide_index=True)
 
 
 sub_step("Nutzer-Statistik",
@@ -7732,7 +7779,7 @@ _tab_keys = [k for k in ["je Markt", "je Quelle", "je Bezug", "je Markt-Quelle-B
                          "je Thema und Markt", "Nutzer-Ranking", "je Datei"] if k in _us]
 for _t, _k in zip(st.tabs(_tab_keys), _tab_keys):
     with _t:
-        st.dataframe(_us[_k].head(500), use_container_width=True, hide_index=True)
+        st.dataframe(_us[_k].head(500), width="stretch", hide_index=True)
 if "Markt-übergreifende Nutzer" in _us and len(_us["Markt-übergreifende Nutzer"]):
     st.info(f"{len(_us['Markt-übergreifende Nutzer'])} Nutzer schreiben in mehr als einem "
             f"Markt. Beim Marktvergleich mitdenken: Dieselbe Stimme zählt dann in beiden.")
@@ -7765,7 +7812,7 @@ with st.expander("Themenraster (Oberthemen = Tabs im Export)", expanded=_presort
             st.error("Kein Vorschlag: " + " | ".join(e["detail"][:200] for e in _tlog.events))
     _th = st.data_editor(
         pd.DataFrame(SS["study_src"].get("themen") or [], columns=["thema", "beschreibung"]),
-        num_rows="dynamic", use_container_width=True, hide_index=True,
+        num_rows="dynamic", width="stretch", hide_index=True,
         key=f"st_th_{SS['study_ver']}",
         column_config={"thema": st.column_config.TextColumn("Oberthema"),
                        "beschreibung": st.column_config.TextColumn("Was gehört dazu? (Beispiele)",
@@ -7831,7 +7878,7 @@ if _presort is not None:
     v2.metric("Bezug je Kommentar geklärt", int((_presort["bezug_kommentar"] != UNKLAR).sum()))
     v3.metric("Relevant, ohne Thema", int((_rel["themen"].apply(len) == 0).sum()))
     v4.metric("Nicht klassifiziert", int((_presort["status"] != "ok").sum()))
-    st.dataframe(presort_overview(corpus, _presort, _ps_study), use_container_width=True,
+    st.dataframe(presort_overview(corpus, _presort, _ps_study), width="stretch",
                  hide_index=True)
     if _ps_study["fragen"]:
         st.caption("Beiträge je Forschungsfrage: " + " · ".join(
@@ -7844,7 +7891,7 @@ if _presort is not None:
             for w in f["werte"]}, "leer": int(_rel["felder"].apply(
                 lambda d, f=f: not d.get(f["feld"])).sum())} for f in _fv]).fillna("")
         with st.expander("Zusatzspalten — Verteilung"):
-            st.dataframe(_fr, use_container_width=True, hide_index=True)
+            st.dataframe(_fr, width="stretch", hide_index=True)
     _mm = corpus.merge(_presort, on="kommentar_id")
     _mix = _mm[_mm["bezug"] == MIXED]
     if len(_mix):
@@ -7860,13 +7907,13 @@ if _presort is not None:
         for f in _ps_study["felder"]:
             _sv[f["feld"]] = _smp["felder"].apply(lambda d, f=f: d.get(f["feld"], "")).values
         _sv["Text"] = _smp["text"].str[:300].values
-        st.dataframe(_sv, use_container_width=True, hide_index=True)
+        st.dataframe(_sv, width="stretch", hide_index=True)
     with st.expander("Ausgefilterte Beiträge (nicht relevant)"):
         st.dataframe(_mm[~_mm["relevant"]][["kommentar_id", "markt", "forum", "text"]].head(300),
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
     if _plog is not None and _plog.events:
         with st.expander(f"Fail-Loud-Log Vorsortierung ({len(_plog.events)})"):
-            st.dataframe(_plog.to_df(), use_container_width=True, hide_index=True)
+            st.dataframe(_plog.to_df(), width="stretch", hide_index=True)
 
 # ── Export ──────────────────────────────────────────────────────────────────
 sub_step("Export für das Qual Coding Tool",
@@ -7947,7 +7994,7 @@ else:
                        f"in der Datei. Beim Auszählen über Tabs hinweg nach Kommentar-ID "
                        f"deduplizieren.")
     with st.expander("Vorschau"):
-        st.dataframe(_shape(_long).head(50), use_container_width=True, hide_index=True)
+        st.dataframe(_shape(_long).head(50), width="stretch", hide_index=True)
 
 
 sub_step("Gesamtanalyse (Fact Sheet)",
@@ -7960,10 +8007,10 @@ for i, (l, v, n) in enumerate(_fs["kpis"][:8]):
     _kc[i % 4].metric(l, v, help=n or None)
 with st.expander("Alle Kennzahlen und Tabellen"):
     st.dataframe(pd.DataFrame(_fs["kpis"], columns=["Kennzahl", "Wert", "Erläuterung"]),
-                 use_container_width=True, hide_index=True)
+                 width="stretch", hide_index=True)
     for _k, _t in _fs["tables"].items():
         st.markdown(f"**{_k}**")
-        st.dataframe(_t, use_container_width=True, hide_index=True)
+        st.dataframe(_t, width="stretch", hide_index=True)
 fs1, fs2 = st.columns(2)
 fs1.download_button("Fact Sheet als HTML (zum Präsentieren)",
                     fact_sheet_html(_fs, _ps_study, safe_str(p_name)).encode("utf-8"),
@@ -8077,7 +8124,7 @@ if st.button("🚀 Analyse starten", type="primary", disabled=(n_work == 0)):
 
     if not codebuch:
         st.error("Kein Codebuch entstanden. Details im Fail-Loud-Log unten.")
-        st.dataframe(log.to_df(), use_container_width=True)
+        st.dataframe(log.to_df(), width="stretch")
         st.stop()
 
     # 5b) Kodierung
@@ -8204,7 +8251,7 @@ tabs = st.tabs(["Themen", "Zusammenhänge", "Forschungsfragen", "Neu entdeckt", 
                 "Codebuch", "Quellen", "Lauf-Log", "Export"])
 
 with tabs[0]:
-    st.dataframe(R["freq_ober"], use_container_width=True, hide_index=True)
+    st.dataframe(R["freq_ober"], width="stretch", hide_index=True)
     for r in R["freq_ober"].itertuples(index=False):
         s = R["summaries_ober"].get(r.obercode, {})
         with st.expander(f"**{r.obercode}** — n={int(r.n_kommentare)} "
@@ -8220,7 +8267,7 @@ with tabs[0]:
             sub = R["freq_sub"][R["freq_sub"]["obercode"] == r.obercode]
             st.dataframe(sub[["subcode", "n_kommentare", "n_autoren", "n_threads",
                               "n_communities", "netto_sentiment"]],
-                         use_container_width=True, hide_index=True)
+                         width="stretch", hide_index=True)
 
 with tabs[1]:
     st.caption("Welche Themen tauchen im selben Beitrag auf? **Lift** = wie viel häufiger "
@@ -8231,13 +8278,13 @@ with tabs[1]:
             "a": "Thema A", "b": "Thema B", "n": "gemeinsame Beiträge",
             "jaccard": "Jaccard", "lift": "Lift",
             "anteil_a": "Anteil an A", "anteil_b": "Anteil an B"})
-        st.dataframe(cdf, use_container_width=True, hide_index=True)
+        st.dataframe(cdf, width="stretch", hide_index=True)
     else:
         st.info("Keine Themenpaare mit mindestens 2 gemeinsamen Beiträgen. "
                 "Bei kleinem Korpus normal.")
     for name, m in (R.get("idx") or {}).items():
         st.markdown(f"**Index nach {name}** — 100 = Durchschnitt des Gesamtkorpus")
-        st.dataframe(m, use_container_width=True, hide_index=True)
+        st.dataframe(m, width="stretch", hide_index=True)
 
 with tabs[2]:
     if not R["fragen_out"]:
@@ -8256,25 +8303,25 @@ with tabs[3]:
                "stehen. Sie werden NICHT automatisch übernommen — nimm sie in die "
                "Themenvorgabe auf und lass den Lauf erneut durchlaufen, wenn sie relevant sind.")
     if R["neue_themen"]:
-        st.dataframe(pd.DataFrame(R["neue_themen"]), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(R["neue_themen"]), width="stretch", hide_index=True)
     else:
         st.success("Keine relevanten Lücken gemeldet — ein Indiz für ein vollständiges Codebuch.")
     if R["verlauf"]:
         st.markdown("**Sättigungsverlauf**")
-        st.dataframe(pd.DataFrame(R["verlauf"]), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(R["verlauf"]), width="stretch", hide_index=True)
 
 with tabs[4]:
     if not R["splits"]:
         st.info("Keine Splits gewählt.")
     for name, sdf in R["splits"].items():
         st.markdown(f"**Split nach {name}**")
-        st.dataframe(sdf, use_container_width=True, hide_index=True)
+        st.dataframe(sdf, width="stretch", hide_index=True)
 
 with tabs[5]:
     cb_rows = [{"obercode": o["obercode"], "subcode": s["subcode"],
                 "definition": s.get("definition", ""), "belege": ", ".join(s.get("belege", []))}
                for o in R["codebuch"] for s in o.get("subcodes", [])]
-    st.dataframe(pd.DataFrame(cb_rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(cb_rows), width="stretch", hide_index=True)
     st.download_button("Codebuch als JSON",
                        json.dumps(R["codebuch"], ensure_ascii=False, indent=2).encode("utf-8"),
                        "codebuch.json", "application/json")
@@ -8291,7 +8338,7 @@ with tabs[5]:
 
 quellen = source_register(corpus, SS.get("file_results", []))
 with tabs[6]:
-    st.dataframe(quellen, use_container_width=True, hide_index=True)
+    st.dataframe(quellen, width="stretch", hide_index=True)
 
 with tabs[7]:
     c1, c2, c3, c4 = st.columns(4)
@@ -8299,7 +8346,7 @@ with tabs[7]:
     c2.metric("Cache-Treffer", log.cache_hits)
     c3.metric("Tokens", f"{log.tokens:,}".replace(",", "."))
     c4.metric("Kosten", f"{log.cost:.3f} €")
-    st.dataframe(log.to_df(), use_container_width=True, hide_index=True)
+    st.dataframe(log.to_df(), width="stretch", hide_index=True)
 
 with tabs[8]:
     methods = build_methods_sheet(R["meta"], stats, R["konz"], R["verlauf"], log, R["codebuch"])
