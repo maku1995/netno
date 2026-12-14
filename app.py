@@ -65,6 +65,12 @@ except Exception as _e:  # nicht nur ImportError: auch kaputte Installationen si
         BS4_IMPORT_ERROR = f"{type(_e).__name__}: {_e} | Fallback: {type(_e2).__name__}: {_e2}"
 
 try:
+    from bs4.element import TemplateString as _TemplateString   # Shadow-DOM (<template>)
+    _TEXT_TYPES = (NavigableString, _TemplateString)
+except Exception:
+    _TEXT_TYPES = None
+
+try:
     import lxml  # noqa: F401
     BS_PARSER = "lxml"
 except ImportError:
@@ -1345,13 +1351,40 @@ def _body_text(el) -> Tuple[str, str]:
 
 
 def _likes_int(s: str) -> str:
-    s = safe_str(s).replace(".", "").replace(",", "").strip()
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kKmM]|Tsd\.?|Mio\.?)?$", s)
+    """'1.234' / '1,2K' / '2.3万' / '1,5 Mio.' -> ganze Zahl. Mit Einheit ist ./, ein Dezimal-
+    zeichen, ohne Einheit ein Tausendertrenner. '赞'/'Like' (= 0 Likes) und '10+' -> ''/10."""
+    s = safe_str(s).strip().rstrip("+").strip()
+    m = re.match(r"^(\d+(?:[.,]\d+)*)\s*([kKmM]|Tsd\.?|Mio\.?|万|萬|亿|億|천|만)?$", s)
     if not m:
         return ""
-    n = float(m.group(1))
-    mult = {"k": 1e3, "m": 1e6, "tsd": 1e3, "tsd.": 1e3, "mio": 1e6, "mio.": 1e6}
-    return str(int(n * mult.get((m.group(2) or "").lower(), 1)))
+    num, unit = m.group(1), (m.group(2) or "").lower()
+    if unit:
+        num = num.replace(",", ".")
+        if num.count(".") > 1:
+            num = num.replace(".", "")
+    else:
+        num = num.replace(".", "").replace(",", "")
+    try:
+        n = float(num)
+    except ValueError:
+        return ""
+    mult = {"k": 1e3, "m": 1e6, "tsd": 1e3, "tsd.": 1e3, "mio": 1e6, "mio.": 1e6,
+            "万": 1e4, "萬": 1e4, "亿": 1e8, "億": 1e8, "천": 1e3, "만": 1e4}
+    return str(int(round(n * mult.get(unit, 1))))
+
+
+def _ttxt(el) -> str:
+    """Wie _txt, liest aber auch Text in <template> (Shadow DOM, z. B. Bilibili)."""
+    if el is None:
+        return ""
+    if _TEXT_TYPES is None:
+        return _txt(el)
+    for im in el.find_all("img", alt=True):            # Emojis/Sticker: '[流泪]' behalten
+        if not im.get("data-netno-alt") and re.fullmatch(r"\[[^\]]{1,8}\]", safe_str(im.get("alt"))):
+            im["data-netno-alt"] = "1"
+            im.insert_after(_TemplateString(im.get("alt")) if im.find_parent("template")
+                            else NavigableString(im.get("alt")))
+    return norm_ws(el.get_text(" ", strip=True, types=_TEXT_TYPES))
 
 
 def _rec(text, quoted, author, date, order, role="beitrag", reply_to="", likes="") -> dict:
@@ -1570,7 +1603,7 @@ REPORT_MIN_CHARS = 600        # kürzer = kein Bericht, nur Teaser
 _ARTICLE_SKIP = re.compile(r"(comment|respond|reply|related|share|social|newsletter|promo|"
                            r"advert|ad-|ads|sponsor|disclaimer|caption|author-box|subscribe|"
                            r"cookie|nav|breadcrumb|footer|sidebar|widget|tags)", re.I)
-_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube"}
+_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote"}
 
 
 def _cls_id(el) -> str:
@@ -1718,7 +1751,134 @@ def _is_article_page(soup) -> bool:
                                    "body.single, .article-content, .entry-content"))
 
 
+_CN_LOC_SPLIT = re.compile(r"\s*[·•]\s*")
+
+
+def _sx_bilibili(soup) -> List[dict]:
+    """Bilibili: Kommentare liegen im Shadow DOM (<template shadowmode>). Hauptkommentar =
+    bili-comment-renderer, Antworten = bili-comment-reply-renderer im selben Thread."""
+    out, seen = [], set()
+    for th in soup.find_all("bili-comment-thread-renderer"):
+        top = th.find("bili-comment-renderer")
+        top_author = ""
+        for c in [top] + th.find_all("bili-comment-reply-renderer"):
+            if c is None:
+                continue
+            author = _ttxt(c.select_one("#user-name a")) or _ttxt(c.select_one("#user-name"))
+            text = _ttxt(c.select_one("bili-rich-text #contents") or c.select_one("#contents"))
+            if not text:
+                continue
+            key = (author, text, _ttxt(c.select_one("#pubdate")))
+            if key in seen:                 # Bilibili zeigt Top-Antworten doppelt (Vorschau)
+                continue
+            seen.add(key)
+            is_reply = c.name == "bili-comment-reply-renderer"
+            # 'Antwort @X :' im Text nennt den eigentlichen Adressaten
+            m = re.match(r"^(?:回复|回覆)\s*@(\S+?)\s*[:：]\s*", text)
+            reply_to = m.group(1) if m else (top_author if is_reply else "")
+            if m:
+                text = text[m.end():]
+            out.append(_rec(text, "", author, _ttxt(c.select_one("#pubdate")), len(out),
+                            "antwort" if is_reply else "beitrag", reply_to,
+                            _likes_int(_ttxt(c.select_one("#like button, #like")))))
+            if not is_reply:
+                top_author = author
+    return out
+
+
+def _sx_douyin(soup) -> List[dict]:
+    """Douyin (抖音): Klassennamen sind gehasht, daher nur über data-e2e und Struktur.
+    Datumszeile '4月前·黑龙江' = relatives Datum + IP-Region."""
+    out = []
+    for it in soup.select("[data-e2e=comment-item]"):
+        info = it.select_one(".comment-item-info-wrap")
+        if info is None:
+            continue
+        a = info.find("a")
+        author = _ttxt(a) if a is not None else ""
+        text, date = "", ""
+        for sib in info.find_next_siblings():
+            t = _ttxt(sib)
+            if not t or sib.select_one(".comment-item-stats-container") or \
+                    "comment-item-stats-container" in (sib.get("class") or []):
+                continue
+            if not text:
+                text = t
+            elif not date and re.search(r"(前|昨天|今天|刚刚|\d{1,2}-\d{1,2})", t):
+                date = t
+        if not text:
+            continue
+        loc = ""
+        if date:
+            parts = _CN_LOC_SPLIT.split(date, maxsplit=1)
+            date, loc = parts[0], (parts[1] if len(parts) > 1 else "")
+        stats = it.select_one(".comment-item-stats-container")
+        likes = ""
+        if stats is not None:
+            m = re.match(r"^\s*(\d+(?:[.,]\d+)?\s*[万萬wW]?)", _ttxt(stats))
+            likes = _likes_int(m.group(1).replace("w", "万").replace("W", "万")) if m else ""
+        is_reply = it.find_parent(attrs={"data-e2e": "comment-item"}) is not None
+        parent = it.find_parent(attrs={"data-e2e": "comment-item"})
+        r = _rec(text, "", author, date, len(out), "antwort" if is_reply else "beitrag",
+                 _ttxt(parent.select_one(".comment-item-info-wrap a")) if parent is not None else "",
+                 likes)
+        r["ort"] = loc
+        out.append(r)
+    return out
+
+
+def _sx_rednote(soup) -> List[dict]:
+    """Xiaohongshu / RedNote (小红书): Notiz (Titel + Text) als Eröffnungsbeitrag, darunter
+    .parent-comment mit Hauptkommentar und .comment-item-sub als Antworten."""
+    out = []
+    desc = soup.select_one("#detail-desc, .note-content .desc")
+    if desc is not None:
+        title = _ttxt(soup.select_one("#detail-title, .note-content .title"))
+        body = _ttxt(desc)
+        sep = " " if re.search(r"[.?!:。？！：🛫]$", title) else ". " if title else ""
+        text = norm_ws(f"{title}{sep}{body}" if title else body)
+        if text:
+            dt = _ttxt(soup.select_one(".note-content .date, .bottom-container .date"))
+            dt = re.sub(r"^(编辑于|发布于)\s*", "", dt)
+            parts = re.split(r"\s+", dt, maxsplit=1)
+            r = _rec(text, "", _ttxt(soup.select_one(".author-wrapper .username, .author .username, "
+                                                    ".author-container .name")),
+                     parts[0] if parts else "", 0, "eroeffnungsbeitrag")
+            r["ort"] = parts[1] if len(parts) > 1 else ""
+            out.append(r)
+    for ci in soup.select(".comment-item"):
+        if ci.find_parent(id="detail-desc"):
+            continue
+        text = _ttxt(ci.select_one(".content .note-text") or ci.select_one(".content"))
+        if not text:
+            continue
+        author = _ttxt(ci.select_one(".author .name, .author-wrapper .name"))
+        d = ci.select_one(".info .date")
+        spans = [_ttxt(x) for x in d.find_all("span", recursive=False)] if d is not None else []
+        loc = _ttxt(d.select_one(".location")) if d is not None else ""
+        date = next((x for x in spans if x and x != loc), "") or _ttxt(d)
+        is_reply = "comment-item-sub" in (ci.get("class") or [])
+        reply_to = ""
+        if is_reply:
+            m = re.match(r"^回复\s*(.+?)\s*[:：]\s*", text)
+            if m:
+                reply_to, text = m.group(1), text[m.end():]
+            else:
+                pc = ci.find_parent(class_="parent-comment")
+                top = pc.select_one(".comment-item:not(.comment-item-sub) .author .name") if pc else None
+                reply_to = _ttxt(top)
+        like = ci.select_one(".interactions .like .count")
+        r = _rec(text, "", author, date, len(out), "antwort" if is_reply else "beitrag",
+                 reply_to, _likes_int(_ttxt(like)))
+        r["ort"] = loc
+        out.append(r)
+    return out
+
+
 STRUCTURED_EXTRACTORS = [
+    ("Bilibili", "bili-comment-thread-renderer", _sx_bilibili),
+    ("Douyin", "[data-e2e=comment-item]", _sx_douyin),
+    ("RedNote", ".parent-comment .comment-item, #detail-desc", _sx_rednote),
     ("YouTube", "ytd-comment-view-model, ytd-comment-renderer", _sx_youtube),
     ("wpForo", "div.wpforo-post .wpforo-post-content", _sx_wpforo),
     ("vBulletin", "div[id^=post_message_]", _sx_vbulletin),
@@ -1741,6 +1901,14 @@ def _declared_total(soup) -> Optional[int]:
             or re.search(r"(?:comments?|kommentare?)\s*\((\d[\d.,]*)\)", _txt(el), re.I)
         if m:
             return int(re.sub(r"[.,]", "", m.group(1)))
+    for sel, rx in (("bili-comments-header-renderer #count", r"(\d[\d.,]*\s*万?)"),
+                    (".comments-container .total", r"共\s*(\d[\d.,]*\s*万?)"),
+                    ("[data-e2e=feed-comment-icon]", r"^(\d[\d.,]*\s*[万wW]?)$")):
+        el = soup.select_one(sel)
+        if el is not None:
+            m = re.search(rx, _ttxt(el))
+            if m and _likes_int(m.group(1).replace("w", "万").replace("W", "万")):
+                return int(_likes_int(m.group(1).replace("w", "万").replace("W", "万")))
     for sel in ("ytd-comments-header-renderer #count", "h2#count", ".comments-title",
                 "#comments-title", ".wpf-topic-stat-replies"):
         el = soup.select_one(sel)
@@ -2020,6 +2188,39 @@ def suggest_selectors(html_text: str, top_n: int = 6) -> List[dict]:
     return rows[:top_n]
 
 
+# Seiten, deren Kommentare erst beim Scrollen nachgeladen werden. Ist beim Speichern nichts
+# geladen, liefern die Fallback-Strategien nur Seitenmüll (Videovorschläge, Footer) — dann
+# lieber 0 Kommentare mit klarer Anleitung als falsche Daten.
+UNLOADED_PAGE_RULES = [
+    ("YouTube", r"<ytd-app[\s>]|<title>[^<]*-\s*YouTube\s*</title>", r"<ytd-comment-(?:view-model|renderer)",
+     "YouTube-Seite ohne geladene Kommentare. Vor dem Speichern bis unter das Video scrollen, "
+     "bis Kommentare erscheinen (für viele Kommentare weiter scrollen) — oder den YouTube-"
+     "Kommentar-Export (CSV) nutzen."),
+    ("Bilibili", r"<title>[^<]*bilibili\s*</title>", r"<bili-comment-thread-renderer",
+     "Bilibili-Seite ohne geladene Kommentare. Zum Kommentarbereich (评论) scrollen und warten, "
+     "bis die Kommentare sichtbar sind, dann speichern."),
+    ("Douyin", r"<title>[^<]*-\s*抖音\s*</title>", r"data-e2e=\"?comment-item",
+     "Douyin-Seite ohne geladene Kommentare. Kommentarbereich öffnen (Sprechblase) und "
+     "scrollen, dann speichern."),
+    ("RedNote", r"<title>[^<]*小红书[^<]*</title>", r"class=\"?(?:parent-comment|comment-item)|id=\"?detail-desc",
+     "Xiaohongshu/RedNote-Seite ohne Notiz und Kommentare. Notiz in der Detailansicht öffnen, "
+     "Kommentare herunterscrollen, dann speichern."),
+    ("WeChat Kanäle", r"<title>\s*视频号\s*</title>",
+     r"comment-item|class=\"?comment",
+     "WeChat Kanäle (视频号): Die Web-Ansicht zeigt nur Videotitel und Zähler, keine Kommentare. "
+     "Kommentare gibt es nur in der WeChat-App — dort Screenshots/Kopie oder ein "
+     "Export-Werkzeug nutzen; diese Datei enthält keine auswertbaren Beiträge."),
+]
+
+
+def unloaded_page_hint(html_text: str) -> str:
+    h = safe_str(html_text)
+    for name, page_sig, content_sig, msg in UNLOADED_PAGE_RULES:
+        if re.search(page_sig, h[:400000], re.I) and not re.search(content_sig, h, re.I):
+            return msg
+    return ""
+
+
 def extract_comments(html_text: str, strategy: str = "auto",
                      custom_selector: str = "") -> dict:
     """Zentrale Extraktionsfunktion.
@@ -2035,6 +2236,13 @@ def extract_comments(html_text: str, strategy: str = "auto",
     result.update(meta)
 
     plat = _detect_platform(html_text)
+    if strategy == "auto" and not safe_str(custom_selector):
+        _hint = unloaded_page_hint(html_text)
+        if _hint:
+            result["warnings"] = ["KEINE KOMMENTARE IN DER DATEI: " + _hint]
+            result["strategy_used"] = "leer"
+            result["angegebene_gesamtzahl"] = _declared_total(soup)
+            return result
 
     _kill_boilerplate(soup)
 
@@ -2135,6 +2343,8 @@ def extract_comments(html_text: str, strategy: str = "auto",
     result["warnings"] = warns
     tried = {a[0] for a in attempts}
     result["angegebene_gesamtzahl"] = _declared_total(soup)
+    if result["angegebene_gesamtzahl"] is None and result.get("platform") in ("Bilibili", "Douyin", "RedNote"):
+        result["angegebene_gesamtzahl"] = _declared_total(_soup(html_text))   # Kopfzeile entfernt
     # Maschinelle Übersetzung durch die Plattform (Reddit '?tl=de'): Wortlaut ist dann NICHT
     # der Originalton der Nutzer — für Netnographie ein Methodenproblem, also laut melden.
     _sp = soup.find("shreddit-post")
@@ -2219,6 +2429,15 @@ def parse_date_loose(raw: str) -> str:
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", r)
     if m:
         return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    # CJK: '2026年9月5日', Korea: '2025. 3. 5.'
+    m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]", r) or \
+        re.search(r"\b(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?", r) or \
+        re.search(r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일", r)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%Y-%m-%d")
+        except Exception:
+            return ""
     m = re.search(r"\b(\d{1,2})[./](\d{1,2})[./](\d{2,4})\b", r)
     if m:
         d, mo, y = m.groups()
@@ -2267,7 +2486,9 @@ BOT_AUTHOR_RE = re.compile(r"^(AutoModerator|.*-ModTeam|.*[_-]bot|bot[_-].*|"
 def is_junk(text: str) -> str:
     """Gibt einen Ausschlussgrund zurück oder ''."""
     t = norm_ws(text)
-    if len(t) < MIN_COMMENT_CHARS:
+    # Ein chinesisches/japanisches Zeichen trägt etwa so viel wie 3 lateinische Buchstaben:
+    # '头等舱可不可以抽烟' (9 Zeichen) ist ein vollständiger Satz, kein Navigationsrest
+    if len(t) + 2 * len(_CJK_RE.findall(t)) < MIN_COMMENT_CHARS:
         return "zu_kurz"
     for pat in JUNK_PATTERNS:
         if pat.search(t):
@@ -2310,7 +2531,16 @@ MARKET_ALIASES = {
     "kr": "South Korea", "kor": "South Korea", "korea": "South Korea", "cn": "China",
     "chn": "China", "ph": "Philippines", "phl": "Philippines", "sg": "Singapore",
     "au": "Australia", "aus": "Australia", "ae": "UAE", "uae": "UAE",
+    "south korea": "South Korea", "southkorea": "South Korea", "sk": "South Korea",
+    "china": "China", "hk": "Hong Kong", "hong kong": "Hong Kong", "hongkong": "Hong Kong",
+    "tw": "Taiwan", "taiwan": "Taiwan", "new zealand": "New Zealand", "nz": "New Zealand",
+    "south africa": "South Africa", "za": "South Africa", "saudi arabia": "Saudi Arabia",
+    "united arab emirates": "UAE", "united states": "USA",
 }
+# Märkte aus zwei Wörtern: 'South_Korea_YouTube_…' darf nicht zu Markt 'South' werden
+MULTIWORD_MARKETS = {"south korea", "north korea", "hong kong", "new zealand", "south africa",
+                     "saudi arabia", "united kingdom", "united states", "great britain",
+                     "costa rica", "sri lanka", "united arab emirates", "czech republic"}
 SOURCE_ALIASES = {
     "youtube": "YouTube", "yt": "YouTube", "reddit": "Reddit", "flyertalk": "FlyerTalk",
     "flyertalk forums": "FlyerTalk", "airlinersnet": "Airliners.net", "airliners": "Airliners.net",
@@ -2320,6 +2550,9 @@ SOURCE_ALIASES = {
     "one mile at a time": "One Mile at a Time", "one mile at a time forum": "One Mile at a Time",
     "omaat": "One Mile at a Time", "tripadvisor": "Tripadvisor", "facebook": "Facebook",
     "instagram": "Instagram", "tiktok": "TikTok", "x": "X", "twitter": "X",
+    "bilibili": "Bilibili", "douyin": "Douyin", "rednote": "RedNote", "xiaohongshu": "RedNote",
+    "xhs": "RedNote", "wechat": "WeChat", "weixin": "WeChat", "weibo": "Weibo",
+    "naver": "Naver", "naver blog": "Naver",
 }
 
 
@@ -2354,8 +2587,29 @@ def parse_filename_meta(filename: str) -> dict:
             # 'USA_YouTube_ep24_…': zweites Stück ist die Quelle, Bezug aus dem Titel
             out["bezug_token"] = titel
         return out
+    # YouTube-Kommentar-Exporter: 'Youtube_comments_<Video-ID>[_Datum]' (ID kann '_' enthalten)
+    my = re.match(r"^(?:(?P<pre>.*?)_+)?(?P<src>youtube|yt)_+comments?_+(?P<vid>[A-Za-z0-9_-]{11})"
+                  r"(?:_+(?P<datum>\d{4}-\d{2}-\d{2}))?$", stem, re.I)
+    if my:
+        # Davor optional eigenes Schema: 'Korea_airbus_Youtube_comments_<ID>'
+        pp = [x for x in re.split(r"_+", my.group("pre") or "") if x.strip()]
+        for k in (3, 2):
+            if len(pp) >= k and " ".join(pp[:k]).lower() in MULTIWORD_MARKETS:
+                pp = [" ".join(pp[:k])] + pp[k:]
+                break
+        rest = [x for x in pp[1:] if not x.isdigit() and canonical_source(x) == x]
+        return {"markt": canonical_market(pp[0]) if pp else "", "forum": "YouTube",
+                "bezug_token": rest[-1] if rest else "", "thread_nr": "",
+                "markt_roh": pp[0] if pp else "", "forum_roh": my.group("src"),
+                "video_id": my.group("vid"), "abrufdatum": my.group("datum") or "",
+                "export_plugin": True}
     parts = [x.strip() for x in re.split(r"_+", stem) if x.strip()]
     out = {"markt": "", "forum": "", "bezug_token": "", "thread_nr": ""}
+    if len(parts) >= 3:
+        for k in (3, 2):
+            if len(parts) > k and " ".join(parts[:k]).lower() in MULTIWORD_MARKETS:
+                parts = [" ".join(parts[:k])] + parts[k:]
+                break
     if len(parts) < 2:
         return out
     nr = parts.pop() if parts[-1].isdigit() and len(parts) >= 3 else ""
@@ -2536,20 +2790,89 @@ def study_context_block(study: dict) -> str:
     return "\n".join(parts)
 
 
+def file_fingerprint(raw: bytes) -> str:
+    return hashlib.sha256(raw or b"").hexdigest()
+
+
+_URL_KEEP_PARAMS = {"v", "t", "f", "p", "id", "tid", "threadid", "topic", "page", "start"}
+
+
+def canonical_page_url(u: str) -> str:
+    """URL ohne Tracking/Anker, damit dieselbe Diskussion unter zwei Links erkannt wird
+    ('?spm_id_from=…', '&lc=…', 'm.youtube.com', 'www.')."""
+    u = safe_str(u).strip()
+    m = re.match(r"^https?://([^/?#]+)([^?#]*)(?:\?([^#]*))?", u, re.I)
+    if not m:
+        return ""
+    host = re.sub(r"^(www|m|old|new)\.", "", m.group(1).lower())
+    host = {"youtu.be": "youtube.com"}.get(host, host)
+    path = m.group(2).rstrip("/")
+    q = []
+    if host == "youtube.com" and m.group(1).lower().endswith("youtu.be"):
+        q, path = [("v", path.strip("/"))], "/watch"
+    for kv in (m.group(3) or "").split("&"):
+        k, _, v = kv.partition("=")
+        if v and (k.lower() == "v" if host == "youtube.com" else k.lower() in _URL_KEEP_PARAMS):
+            q.append((k.lower(), v))
+    return host + path + ("?" + "&".join(f"{k}={v}" for k, v in sorted(q)) if q else "")
+
+
+def find_duplicate_files(files: dict, extractions: dict, file_meta: dict,
+                         min_overlap: float = 0.8) -> List[dict]:
+    """Doppelt gespeicherte Diskussionen finden (viele Researcher, verschiedene Dateinamen).
+    1) byte-identische Dateien, 2) gleiche Seiten-URL, 3) ≥80 % gleiche Kommentartexte
+    (fängt neu gespeicherte Kopien derselben Seite, deren Bytes nie gleich sind).
+    Behalten wird je Paar die Datei mit mehr Kommentaren; die andere steht in 'Datei'."""
+    names = list(files)
+    n_com = {n: len((extractions.get(n) or {}).get("comments", [])) for n in names}
+    keys = {}
+    for n in names:
+        ks = {norm_key(c.get("text")) for c in (extractions.get(n) or {}).get("comments", [])}
+        keys[n] = {k for k in ks if len(k) >= 20}
+    urls = {n: canonical_page_url(safe_str((file_meta.get(n) or {}).get("url"))
+                                  or safe_str((extractions.get(n) or {}).get("url"))) for n in names}
+    out, dropped = [], set()
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if a in dropped or b in dropped:
+                continue
+            art, wert = "", ""
+            ha, hb = files[a].get("sha256"), files[b].get("sha256")
+            if ha and ha == hb:
+                art, wert = "identische Datei", "100%"
+            else:
+                A, B = keys[a], keys[b]
+                small = min(len(A), len(B))
+                ov = len(A & B) / small if small else 0.0
+                if small >= 3 and ov >= min_overlap:
+                    art, wert = "gleiche Kommentare", f"{ov:.0%}"
+                elif urls[a] and urls[a] == urls[b] and (ov >= 0.5 or not small):
+                    art, wert = "gleiche Seiten-URL", f"{ov:.0%} gleiche Kommentare"
+            if art:
+                keep, drop = (a, b) if n_com[a] >= n_com[b] else (b, a)
+                dropped.add(drop)
+                out.append({"Datei": drop, "Doppelt zu": keep, "Art": art, "Übereinstimmung": wert,
+                            "Kommentare (Datei)": n_com[drop], "Kommentare (behalten)": n_com[keep]})
+    return out
+
+
 def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
     """Eine hochgeladene Datei einlesen: (Dateieintrag, Metadaten aus Name/MHTML/Export)."""
     if name.lower().endswith((".csv", ".xlsx", ".xls")):
         recs, _mapping, warn = read_table_comments(raw, name)
+        dmeta_tab = {"abruf": safe_str(_mapping.get("_abruf"))}
         text, dmeta, enc = "", {}, "tabelle"
         entry = {"html": "", "encoding": enc, "warn": warn,
                                 "table_records": recs}
     else:
         text, dmeta, enc, warn = load_document(raw, name)
         entry = {"html": text, "encoding": enc, "warn": warn}
+    entry["sha256"] = file_fingerprint(raw)
     # MHTML liefert Quell-URL, Seitentitel und Abrufdatum frei Haus —
     # genau die Felder, die das Quellenregister sonst per Hand braucht.
     fm = parse_filename_meta(name)
     abruf = parse_rfc_date(dmeta.get("abrufdatum_roh", "")) or fm.get("abrufdatum") or \
+        (dmeta_tab.get("abruf") if enc == "tabelle" else "") or \
         datetime.now().strftime("%Y-%m-%d")
     if enc == "tabelle":
         _u = next((safe_str(r.get("url")) for r in recs if r.get("url")), "")
@@ -2562,6 +2885,8 @@ def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
                                                 "reddit.com": "Reddit"}.get(_host, _host))
         if fm.get("titel"):
             dmeta["thread_titel"] = fm["titel"]
+        elif fm.get("video_id"):
+            dmeta["thread_titel"] = f"YouTube-Video {fm['video_id']}"
     meta = ({
         "community": (fm["forum"] or re.sub(FILE_EXT_RE, "", name, flags=re.I))[:60],
         "markt": fm["markt"], "forum": fm["forum"], "bezug_token": fm["bezug_token"],
@@ -2584,7 +2909,8 @@ TABLE_COLUMN_HINTS = {
     "author": ["author", "username", "user", "author name", "authordisplayname",
                "author_display_name", "name", "channel", "nutzer", "autor", "by"],
     "date": ["date", "time", "published", "publishedat", "published_at", "created",
-             "created_utc", "createdat", "created_at", "timestamp", "datum", "updatedat"],
+             "created_utc", "createdat", "created_at", "timestamp", "datum", "commenttime",
+             "comment time", "commentdate", "publishtime", "posttime", "updatedat"],
     "likes": ["likes", "like count", "likecount", "like_count", "score", "upvotes", "ups",
               "votes", "points"],
     "reply_to": ["parent", "parent_author", "reply to", "in reply to", "replyto", "parent_id",
@@ -2629,6 +2955,19 @@ def read_table_comments(raw: bytes, filename: str) -> Tuple[List[dict], dict, Li
     flag_cols = {"reply": next((_n[k] for k in ("isreply", "reply", "istantwort") if k in _n), ""),
                  "owner": next((_n[k] for k in ("ischannelowner", "channelowner", "isowner",
                                                 "isauthor") if k in _n), "")}
+    # Antwort-Spalte mit IDs ('ParentID') statt Namen: über die ID-Spalte zum Autor auflösen
+    id_col = next((_n[k] for k in ("id", "commentid", "comment_id", "cid") if k in _n), "")
+    parent_is_id = bool(mapping["reply_to"]) and re.search(r"id$", mapping["reply_to"], re.I) \
+        and mapping["reply_to"] != id_col
+    id_author = {}
+    if parent_is_id and id_col and mapping["author"]:
+        id_author = {safe_str(i): safe_str(a).lstrip("'") for i, a in
+                     zip(df[id_col], df[mapping["author"]])}
+    # Abrufzeitpunkt des Exports ('ExportTime') als Abrufdatum
+    exp_col = next((_n[k] for k in ("exporttime", "exportedat", "exportdate", "scrapedat",
+                                    "retrievedat", "crawledat") if k in _n), "")
+    if exp_col:
+        mapping["_abruf"] = next((parse_date_loose(v) for v in df[exp_col] if parse_date_loose(v)), "")
     recs = []
     for _, r in df.iterrows():
         text = norm_ws(r.get(mapping["text"], ""))
@@ -2637,11 +2976,14 @@ def read_table_comments(raw: bytes, filename: str) -> Tuple[List[dict], dict, Li
         date = safe_str(r.get(mapping["date"], "")) if mapping["date"] else ""
         if re.fullmatch(r"\d{9,10}(\.\d+)?", date):          # Unix-Zeit (Reddit created_utc)
             date = datetime.fromtimestamp(float(date), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-        rec = _mk_record(text, "", safe_str(r.get(mapping["author"], "")) if mapping["author"] else "",
-                         date, len(recs))
+        # Excel-Schutzapostroph mancher Exporter ("'@name") entfernen
+        author = safe_str(r.get(mapping["author"], "")).lstrip("'") if mapping["author"] else ""
+        date = re.sub(r"\s*\((?:bearbeitet|edited|modifié|editado)\)\s*$", "", date, flags=re.I)
+        rec = _mk_record(text, "", author, date, len(recs))
         rec["likes"] = _likes_int(r.get(mapping["likes"], "")) if mapping["likes"] else ""
-        rec["reply_to"] = safe_str(r.get(mapping["reply_to"], "")) if mapping["reply_to"] else ""
-        rec["role"] = "antwort" if rec["reply_to"] else "beitrag"
+        parent = safe_str(r.get(mapping["reply_to"], "")) if mapping["reply_to"] else ""
+        rec["reply_to"] = (id_author.get(parent, "") if parent_is_id else parent)
+        rec["role"] = "antwort" if parent else "beitrag"
         # Ja/Nein-Spalten mancher Exporter ('Is Reply', 'Is Channel Owner')
         if flag_cols.get("reply") and _yes(r.get(flag_cols["reply"])):
             rec["role"] = "antwort"
@@ -2649,7 +2991,10 @@ def read_table_comments(raw: bytes, filename: str) -> Tuple[List[dict], dict, Li
             rec["role"] = "kanalinhaber"
         rec["url"] = safe_str(r.get(mapping["url"], "")) if mapping["url"] else ""
         recs.append(rec)
-    warn.insert(0, "Tabellen-Import: " + ", ".join(f"{k}←'{v}'" for k, v in mapping.items() if v))
+    warn.insert(0, "Tabellen-Import: " + ", ".join(f"{k}←'{v}'" for k, v in mapping.items()
+                                                    if v and not k.startswith("_")))
+    if parent_is_id:
+        warn.append(f"Antworten über '{mapping['reply_to']}' ↔ '{id_col}' dem Autor zugeordnet")
     return recs, mapping, warn
 
 
@@ -2676,6 +3021,26 @@ def estimate_year(datum_iso: str, datum_roh: str, abrufdatum: str) -> Tuple[str,
     if datum_iso:
         return datum_iso[:4], "exakt"
     r = safe_str(datum_roh).lower()
+    try:
+        ref = datetime.strptime(safe_str(abrufdatum)[:10], "%Y-%m-%d")
+    except ValueError:
+        ref = datetime.now()
+    # Chinesisch/Koreanisch: '4月前', '3个月前', '2年前', '5天前', '3년 전', '2개월 전'
+    mc = re.search(r"(\d+)\s*(年|个月|個月|月|周|週|星期|天|日|小时|小時|分钟|分鐘|秒|"
+                   r"년|개월|달|주|일|시간|분)\s*(?:前|전)", r)
+    if mc:
+        n, u = int(mc.group(1)), mc.group(2)
+        days = n * (365 if u in ("年", "년") else 30 if u in ("个月", "個月", "月", "개월", "달") else
+                    7 if u in ("周", "週", "星期", "주") else 1 if u in ("天", "日", "일") else 0)
+        return str((ref - pd.Timedelta(days=days)).year), "ca."
+    if re.search(r"(昨天|前天|今天|刚刚|剛剛|小时前|分钟前|어제|오늘|방금)", r):
+        return str(ref.year), "ca."
+    # Monat-Tag ohne Jahr ('11-23', '3月5日'): Jahr des Abrufs, bzw. Vorjahr wenn sonst Zukunft
+    md = re.match(r"^\s*(\d{1,2})-(\d{1,2})(?!\d|-)", r) or re.search(r"(\d{1,2})月(\d{1,2})[日号]", r)
+    if md and 1 <= int(md.group(1)) <= 12:
+        mo, dd = int(md.group(1)), int(md.group(2))
+        y = ref.year - 1 if (mo, dd) > (ref.month, ref.day) else ref.year
+        return str(y), "ca."
     m = re.search(r"(?:vor\s+)?(\d+|einem|einer|a|an|one)\s+"
                   r"(jahr|jahren|year|years|monat|monaten|month|months|woche|wochen|week|weeks|"
                   r"tag|tagen|day|days|stunde|stunden|hour|hours|minute|minuten|minutes)", r)
@@ -2683,10 +3048,6 @@ def estimate_year(datum_iso: str, datum_roh: str, abrufdatum: str) -> Tuple[str,
         return "", ""
     n = int(m.group(1)) if m.group(1).isdigit() else 1
     unit = m.group(2)
-    try:
-        ref = datetime.strptime(safe_str(abrufdatum)[:10], "%Y-%m-%d")
-    except ValueError:
-        ref = datetime.now()
     days = n * (365 if unit.startswith(("jahr", "year")) else
                 30 if unit.startswith(("monat", "month")) else
                 7 if unit.startswith(("woche", "week")) else
@@ -6336,21 +6697,40 @@ with st.expander("🔗 Stattdessen (oder zusätzlich) URLs abrufen"):
 col_a, col_b = st.columns([3, 1])
 with col_b:
     if st.button("Dateien zurücksetzen"):
-        SS["files"], SS["file_meta"], SS["extractions"] = {}, {}, {}
+        SS["files"], SS["file_meta"], SS["extractions"], SS["dupe_skipped"] = {}, {}, {}, {}
         SS["corpus"], SS["results"] = None, None
         st.rerun()
 
 if uploads:
-    new = 0
+    new, skipped = 0, []
     for up in uploads:
-        if up.name in SS["files"]:
+        raw = up.read()
+        fp = file_fingerprint(raw)
+        name = up.name
+        if name in SS["files"]:
+            if SS["files"][name].get("sha256") in (fp, None):
+                continue                                  # dieselbe Datei, schon da
+            # gleicher Name, anderer Inhalt (zwei Researcher, gleiches Schema): nicht verwerfen
+            stem, ext = os.path.splitext(name)
+            k = 2
+            while f"{stem} ({k}){ext}" in SS["files"]:
+                k += 1
+            name = f"{stem} ({k}){ext}"
+        twin = next((n for n, f in SS["files"].items() if f.get("sha256") == fp), "")
+        if twin:
+            skipped.append((name, twin))
             continue
-        entry, meta = ingest_upload(up.name, up.read())
-        SS["files"][up.name] = entry
-        SS["file_meta"].setdefault(up.name, meta)
+        entry, meta = ingest_upload(name, raw)
+        SS["files"][name] = entry
+        SS["file_meta"].setdefault(name, meta)
         new += 1
     if new:
         st.success(f"{new} Datei(en) eingelesen.")
+    if skipped:
+        SS.setdefault("dupe_skipped", {}).update({a: b for a, b in skipped})
+if SS.get("dupe_skipped"):
+    st.warning("**Identische Dateien nicht eingelesen** (gleicher Inhalt Byte für Byte, "
+               "anderer Name):\n" + "\n".join(f"- {a} = {b}" for a, b in SS["dupe_skipped"].items()))
 
 if not SS["files"]:
     st.info("Noch keine Dateien. Tipp: Seite im Browser vollständig ausklappen "
@@ -6430,6 +6810,21 @@ for name, f in SS["files"].items():
                      + " | ".join(ex.get("warnings", []))[:200],
     })
 pf_df = pd.DataFrame(pf_rows)
+
+# Doppelt gespeicherte Diskussionen (verschiedene Researcher, verschiedene Dateinamen)
+_dups = find_duplicate_files(SS["files"], SS["extractions"], SS["file_meta"]) \
+    if SS["extractions"] else []
+if _dups:
+    st.error(f"**{len(_dups)} Datei(en) sind Doppel einer anderen Datei.** Sie würden Quellen, "
+             f"Kommentare und Nutzer doppelt zählen. Behalten wird jeweils die Datei mit mehr "
+             f"Kommentaren (vollständiger gescrollt).")
+    st.dataframe(pd.DataFrame(_dups), hide_index=True, width="stretch")
+    if st.button(f"{len(_dups)} doppelte Datei(en) entfernen", type="primary", key="drop_dups"):
+        for d in _dups:
+            for k in ("files", "file_meta", "extractions"):
+                SS[k].pop(d["Datei"], None)
+        SS["corpus"], SS["results"] = None, None
+        st.rerun()
 
 _mt = [n for n, ex in SS["extractions"].items() if ex.get("maschinell_uebersetzt")]
 if _mt:
