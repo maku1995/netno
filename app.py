@@ -2339,6 +2339,21 @@ def parse_filename_meta(filename: str) -> dict:
     erst mit dem Studien-Setup (resolve_bezug), damit spätere Änderungen am Setup greifen."""
     stem = re.sub(FILE_EXT_RE, "", safe_str(filename), flags=re.I)
     stem = re.sub(r"\s*\(\d+\)$", "", stem).strip()      # Browser-Duplikat "… (1)"
+    # Export-Plugins (z. B. 'ep24_comments_<Videotitel>_2026-12-14.csv'): Titel und Abrufdatum
+    # stecken im Namen. Davor darf das eigene Schema stehen: 'USA_YouTube_boeing_ep24_comments_…'
+    mx = re.match(r"^(?:(?P<pre>.*?)_+)?(?:ep\d*_)comments?_+(?P<titel>.+?)_+(?P<datum>\d{4}-\d{2}-\d{2})$",
+                  stem, re.I)
+    if mx:
+        pre = parse_filename_meta(mx.group("pre")) if mx.group("pre") else {}
+        titel = re.sub(r"_+", " ", mx.group("titel")).strip()
+        out = {"markt": pre.get("markt", ""), "forum": pre.get("forum", ""),
+               "bezug_token": pre.get("bezug_token") or titel, "thread_nr": pre.get("thread_nr", ""),
+               "markt_roh": pre.get("markt_roh", ""), "forum_roh": pre.get("forum_roh", ""),
+               "titel": titel, "abrufdatum": mx.group("datum"), "export_plugin": True}
+        if pre.get("markt") and not pre.get("bezug_token") and pre.get("forum"):
+            # 'USA_YouTube_ep24_…': zweites Stück ist die Quelle, Bezug aus dem Titel
+            out["bezug_token"] = titel
+        return out
     parts = [x.strip() for x in re.split(r"_+", stem) if x.strip()]
     out = {"markt": "", "forum": "", "bezug_token": "", "thread_nr": ""}
     if len(parts) < 2:
@@ -2480,6 +2495,47 @@ def study_context_block(study: dict) -> str:
     return "\n".join(parts)
 
 
+def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
+    """Eine hochgeladene Datei einlesen: (Dateieintrag, Metadaten aus Name/MHTML/Export)."""
+    if name.lower().endswith((".csv", ".xlsx", ".xls")):
+        recs, _mapping, warn = read_table_comments(raw, name)
+        text, dmeta, enc = "", {}, "tabelle"
+        entry = {"html": "", "encoding": enc, "warn": warn,
+                                "table_records": recs}
+    else:
+        text, dmeta, enc, warn = load_document(raw, name)
+        entry = {"html": text, "encoding": enc, "warn": warn}
+    # MHTML liefert Quell-URL, Seitentitel und Abrufdatum frei Haus —
+    # genau die Felder, die das Quellenregister sonst per Hand braucht.
+    fm = parse_filename_meta(name)
+    abruf = parse_rfc_date(dmeta.get("abrufdatum_roh", "")) or fm.get("abrufdatum") or \
+        datetime.now().strftime("%Y-%m-%d")
+    if enc == "tabelle":
+        _u = next((safe_str(r.get("url")) for r in recs if r.get("url")), "")
+        if _u:
+            dmeta = {**dmeta, "url": re.sub(r"[&?]lc=[^&]+", "", _u)}
+            if not fm["forum"]:
+                _host = re.sub(r"^www\.", "", re.sub(r"^https?://([^/]+).*$", r"\1", _u))
+                fm["forum"] = canonical_source({"youtu.be": "YouTube", "youtube.com": "YouTube",
+                                                "m.youtube.com": "YouTube",
+                                                "reddit.com": "Reddit"}.get(_host, _host))
+        if fm.get("titel"):
+            dmeta["thread_titel"] = fm["titel"]
+    meta = ({
+        "community": (fm["forum"] or re.sub(FILE_EXT_RE, "", name, flags=re.I))[:60],
+        "markt": fm["markt"], "forum": fm["forum"], "bezug_token": fm["bezug_token"],
+        "thread_nr": fm["thread_nr"],
+        "plattform": "", "thread_titel": safe_str(dmeta.get("thread_titel")),
+        "url": safe_str(dmeta.get("url")),
+        "abrufdatum": abruf,
+        "quelle": {"mhtml": "MHTML/HTML manuell", "tabelle": "CSV/Excel-Export"}.get(
+            enc, "HTML manuell"),
+        "archiv": "",
+        "strategie": "auto", "selector": "",
+    })
+    return entry, meta
+
+
 # ── Tabellen-Import (CSV/Excel aus Chrome-Plugins für Reddit, YouTube …) ────
 TABLE_COLUMN_HINTS = {
     "text": ["comment", "comment text", "commenttext", "comment_text", "body", "text", "content",
@@ -2528,6 +2584,10 @@ def read_table_comments(raw: bytes, filename: str) -> Tuple[List[dict], dict, Li
         mapping["text"] = max(lens, key=lens.get) if lens else ""
         warn.append(f"Keine Textspalte am Namen erkannt — längste Spalte "
                     f"'{mapping['text']}' verwendet. Bitte prüfen!")
+    _n = {re.sub(r"[^a-z0-9]", "", c.lower()): c for c in cols}
+    flag_cols = {"reply": next((_n[k] for k in ("isreply", "reply", "istantwort") if k in _n), ""),
+                 "owner": next((_n[k] for k in ("ischannelowner", "channelowner", "isowner",
+                                                "isauthor") if k in _n), "")}
     recs = []
     for _, r in df.iterrows():
         text = norm_ws(r.get(mapping["text"], ""))
@@ -2541,10 +2601,19 @@ def read_table_comments(raw: bytes, filename: str) -> Tuple[List[dict], dict, Li
         rec["likes"] = _likes_int(r.get(mapping["likes"], "")) if mapping["likes"] else ""
         rec["reply_to"] = safe_str(r.get(mapping["reply_to"], "")) if mapping["reply_to"] else ""
         rec["role"] = "antwort" if rec["reply_to"] else "beitrag"
+        # Ja/Nein-Spalten mancher Exporter ('Is Reply', 'Is Channel Owner')
+        if flag_cols.get("reply") and _yes(r.get(flag_cols["reply"])):
+            rec["role"] = "antwort"
+        if flag_cols.get("owner") and _yes(r.get(flag_cols["owner"])):
+            rec["role"] = "kanalinhaber"
         rec["url"] = safe_str(r.get(mapping["url"], "")) if mapping["url"] else ""
         recs.append(rec)
     warn.insert(0, "Tabellen-Import: " + ", ".join(f"{k}←'{v}'" for k, v in mapping.items() if v))
     return recs, mapping, warn
+
+
+def _yes(v) -> bool:
+    return safe_str(v).strip().lower() in ("yes", "ja", "true", "1", "y", "wahr", "x")
 
 
 def table_extraction(recs: List[dict], warn: List[str]) -> dict:
@@ -2584,6 +2653,13 @@ def estimate_year(datum_iso: str, datum_roh: str, abrufdatum: str) -> Tuple[str,
     return str((ref - pd.Timedelta(days=days)).year), "ca."
 
 
+def _p90len(col: pd.Series) -> int:
+    """90-%-Länge der Zellinhalte; leere/fehlende Werte (NA) zählen als 0 statt NaN."""
+    q = col.map(lambda v: 0 if v is None or (isinstance(v, float) and math.isnan(v))
+                or v is pd.NA else len(str(v))).quantile(0.9)
+    return 0 if pd.isna(q) else int(q)
+
+
 def frames_to_xlsx(sheets: Dict[str, pd.DataFrame]) -> bytes:
     buf = io.BytesIO()
     used = set()
@@ -2594,11 +2670,11 @@ def frames_to_xlsx(sheets: Dict[str, pd.DataFrame]) -> bytes:
             df.to_excel(xw, sheet_name=sn, index=False)
             ws = xw.sheets[sn]
             for i, col in enumerate(df.columns):
-                p90 = int(df[col].astype(str).str.len().quantile(0.9)) if len(df) else 0
+                p90 = _p90len(df[col]) if len(df) else 0
                 is_text = col in ("Aussage", "text") or p90 > 120
                 width = 70 if is_text else min(
                     40, max(10, len(str(col)) + 2,
-                            int(df[col].astype(str).str.len().quantile(0.9)) + 2 if len(df) else 0))
+                            _p90len(df[col]) + 2 if len(df) else 0))
                 ws.set_column(i, i, width, wrap if is_text else None)
             ws.freeze_panes(1, 0)
             if len(df.columns):
@@ -6206,32 +6282,9 @@ if uploads:
     for up in uploads:
         if up.name in SS["files"]:
             continue
-        raw = up.read()
-        if up.name.lower().endswith((".csv", ".xlsx", ".xls")):
-            recs, _mapping, warn = read_table_comments(raw, up.name)
-            text, dmeta, enc = "", {}, "tabelle"
-            SS["files"][up.name] = {"html": "", "encoding": enc, "warn": warn,
-                                    "table_records": recs}
-        else:
-            text, dmeta, enc, warn = load_document(raw, up.name)
-            SS["files"][up.name] = {"html": text, "encoding": enc, "warn": warn}
-        # MHTML liefert Quell-URL, Seitentitel und Abrufdatum frei Haus —
-        # genau die Felder, die das Quellenregister sonst per Hand braucht.
-        abruf = parse_rfc_date(dmeta.get("abrufdatum_roh", "")) or \
-            datetime.now().strftime("%Y-%m-%d")
-        fm = parse_filename_meta(up.name)
-        SS["file_meta"].setdefault(up.name, {
-            "community": (fm["forum"] or re.sub(FILE_EXT_RE, "", up.name, flags=re.I))[:60],
-            "markt": fm["markt"], "forum": fm["forum"], "bezug_token": fm["bezug_token"],
-            "thread_nr": fm["thread_nr"],
-            "plattform": "", "thread_titel": safe_str(dmeta.get("thread_titel")),
-            "url": safe_str(dmeta.get("url")),
-            "abrufdatum": abruf,
-            "quelle": {"mhtml": "MHTML/HTML manuell", "tabelle": "CSV/Excel-Export"}.get(
-                enc, "HTML manuell"),
-            "archiv": "",
-            "strategie": "auto", "selector": "",
-        })
+        entry, meta = ingest_upload(up.name, up.read())
+        SS["files"][up.name] = entry
+        SS["file_meta"].setdefault(up.name, meta)
         new += 1
     if new:
         st.success(f"{new} Datei(en) eingelesen.")
