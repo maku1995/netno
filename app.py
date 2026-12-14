@@ -3047,6 +3047,7 @@ def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
         text, dmeta, enc, warn = load_document(raw, name)
         entry = {"html": text, "encoding": enc, "warn": warn}
     entry["sha256"] = file_fingerprint(raw)
+    entry["size"] = len(raw)
     seiten_jahr = ""
     if text:
         _mu = re.search(r'itemprop="(?:uploadDate|datePublished)"\s+content="((?:19|20)\d\d)', text) or \
@@ -7287,6 +7288,10 @@ with col_b:
 if uploads:
     new, skipped = 0, []
     for up in uploads:
+        # Bereits eingelesen (gleicher Name, gleiche Größe): nicht bei jedem Klick neu lesen und
+        # hashen — bei ~1 GB Upload würde sonst jede Interaktion Sekunden kosten
+        if up.name in SS["files"] and SS["files"][up.name].get("size") == up.size:
+            continue
         raw = up.read()
         fp = file_fingerprint(raw)
         name = up.name
@@ -7375,7 +7380,11 @@ for name, f in SS["files"].items():
         status = "PRUEFEN"
     elif n < 3:
         status = "sehr wenig"
-    shell, shell_reasons = (False, []) if "table_records" in f else detect_js_shell(f["html"], n)
+    # einmal je Extraktion prüfen statt bei jedem Klick (bei 300 Dateien sonst ~20 s je Rerun)
+    if "_shell" not in ex and name in SS["extractions"]:
+        ex["_shell"] = (False, []) if "table_records" in f else detect_js_shell(f["html"], n)
+    shell, shell_reasons = ex.get("_shell") or ((False, []) if "table_records" in f
+                                                else detect_js_shell(f["html"], n))
     if shell and safe_str(m.get("quelle")).startswith("URL"):
         status = "JS-HUELLE"
     pf_rows.append({
