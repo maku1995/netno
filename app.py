@@ -2441,7 +2441,48 @@ def normalize_study(raw: dict) -> dict:
             "fragen": [safe_str(f) for f in fragen if safe_str(f)],
             "bezug_name": safe_str(raw.get("bezug_name")) or "Bezug",
             "bezug_werte": werte, "felder": felder, "themen": themen,
-            "uebersetzung": safe_str(raw.get("uebersetzung")) or "Deutsch"}
+            "uebersetzung": safe_str(raw.get("uebersetzung")) or "Deutsch",
+            "zeitraum_von": _year_or_none(raw.get("zeitraum_von")),
+            "zeitraum_bis": _year_or_none(raw.get("zeitraum_bis")),
+            "ohne_datum": "ausschließen" if safe_str(raw.get("ohne_datum")) == "ausschließen"
+                          else "behalten"}
+
+
+def _year_or_none(v) -> Optional[int]:
+    try:
+        y = int(float(safe_str(v)))
+        return y if 1990 <= y <= 2100 else None
+    except (TypeError, ValueError):
+        return None
+
+
+TIME_REASONS = ("vor_zeitraum", "nach_zeitraum", "ohne_datum")
+
+
+def apply_time_filter(corpus: pd.DataFrame, study: dict) -> pd.DataFrame:
+    """Studienzeitraum anwenden, ohne den Korpus neu zu bauen: Beiträge außerhalb werden
+    ausgeschlossen (mit Grund), frühere Zeitausschlüsse werden bei geändertem Zeitraum
+    zurückgenommen. Maßgeblich ist das Jahr des einzelnen Beitrags (auch 'ca.'-Jahre)."""
+    if corpus is None or not len(corpus):
+        return corpus
+    df = corpus.copy()
+    was_time = df["ausschlussgrund"].isin(TIME_REASONS)
+    df.loc[was_time, ["qualitaet", "ausschlussgrund"]] = ["ok", ""]
+    von, bis = study.get("zeitraum_von"), study.get("zeitraum_bis")
+    if not von and not bis and study.get("ohne_datum") != "ausschließen":
+        return df
+    jahr = pd.to_numeric(df["jahr"], errors="coerce")
+    ok = df["qualitaet"] == "ok"
+    if von:
+        m = ok & (jahr < von)
+        df.loc[m, ["qualitaet", "ausschlussgrund"]] = ["ausgeschlossen", "vor_zeitraum"]
+    if bis:
+        m = ok & (jahr > bis)
+        df.loc[m, ["qualitaet", "ausschlussgrund"]] = ["ausgeschlossen", "nach_zeitraum"]
+    if study.get("ohne_datum") == "ausschließen" and (von or bis):
+        m = (df["qualitaet"] == "ok") & jahr.isna()
+        df.loc[m, ["qualitaet", "ausschlussgrund"]] = ["ausgeschlossen", "ohne_datum"]
+    return df
 
 
 TRANSLATION_TARGETS = {"Deutsch": "German", "Englisch": "English", "Keine": ""}
@@ -2797,8 +2838,14 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
     declared = {k: v for k, v in (declared or {}).items() if v}
     n_decl = sum(declared.values())
 
-    funnel = [("Beiträge und Berichtsabschnitte extrahiert", len(corpus)),
-              ("nach Bereinigung analysierbar (ohne Dubletten, Müll, Bots)", len(ok))]
+    _n_time = int(corpus["ausschlussgrund"].isin(TIME_REASONS).sum())
+    funnel = [("Beiträge und Berichtsabschnitte extrahiert", len(corpus))]
+    if _n_time:
+        funnel.append(("nach Bereinigung (ohne Dubletten, Müll, Bots)", len(ok) + _n_time))
+        _zr = f"{study.get('zeitraum_von') or '…'}–{study.get('zeitraum_bis') or '…'}"
+        funnel.append((f"im Studienzeitraum {_zr} — analysierbar", len(ok)))
+    else:
+        funnel.append(("nach Bereinigung analysierbar (ohne Dubletten, Müll, Bots)", len(ok)))
     rel = None
     if presort is not None and len(presort):
         rel = ok.merge(presort, on="kommentar_id")
@@ -6165,6 +6212,21 @@ with st.expander("Studien-Setup", expanded=not (_src.get("thema") or _src.get("f
                                                                    width="large"),
                        "werte": st.column_config.TextColumn("Erlaubte Werte (Komma, leer = frei)")})
 
+    st.markdown("**Studienzeitraum** — Beiträge außerhalb fallen automatisch raus "
+                "(wirkt sofort, ohne Korpus neu zu bauen).")
+    zc1, zc2, zc3 = st.columns(3)
+    _zv = zc1.number_input("Von Jahr (leer = offen)", min_value=1990, max_value=2100, step=1,
+                           value=_year_or_none(_src.get("zeitraum_von")), key=f"st_zv_{_v}",
+                           placeholder="z. B. 2016")
+    _zb = zc2.number_input("Bis Jahr (leer = offen)", min_value=1990, max_value=2100, step=1,
+                           value=_year_or_none(_src.get("zeitraum_bis")), key=f"st_zb_{_v}",
+                           placeholder="z. B. 2026")
+    _od = zc3.radio("Beiträge ohne erkennbares Datum", ["behalten", "ausschließen"],
+                    index=1 if _src.get("ohne_datum") == "ausschließen" else 0,
+                    key=f"st_od_{_v}", horizontal=True,
+                    help="Ohne Datum lässt sich nicht prüfen, ob ein Beitrag im Zeitraum liegt. "
+                         "'Behalten' ist großzügiger, 'ausschließen' strenger. Jahre aus "
+                         "relativen Angaben ('vor 3 Jahren') gelten als bekannt (± 1 Jahr).")
     _tr_opts = list(TRANSLATION_TARGETS)
     _uebers = st.selectbox(
         "Übersetzung fremdsprachiger Kommentare", _tr_opts,
@@ -6176,7 +6238,8 @@ with st.expander("Studien-Setup", expanded=not (_src.get("thema") or _src.get("f
 
 _study_raw = {"thema": _thema, "kontext": _kontext, "fragen": _fragen_txt, "bezug_name": _bn,
               "bezug_werte": _bw.to_dict("records"), "felder": _fe.to_dict("records"),
-              "themen": _src.get("themen", []), "uebersetzung": _uebers}
+              "themen": _src.get("themen", []), "uebersetzung": _uebers,
+              "zeitraum_von": _zv, "zeitraum_bis": _zb, "ohne_datum": _od}
 study = normalize_study(_study_raw)
 SS["study"] = study
 with st.expander("Setup speichern"):
@@ -6544,7 +6607,16 @@ if st.button("Korpus erzeugen", type="primary"):
 if SS["corpus"] is None:
     st.stop()
 
-corpus, stats = SS["corpus"], SS["stats"]
+corpus, stats = apply_time_filter(SS["corpus"], study), dict(SS["stats"])
+_n_time = int(corpus["ausschlussgrund"].isin(TIME_REASONS).sum())
+stats["n_analysierbar"] = int((corpus["qualitaet"] == "ok").sum())
+if study.get("zeitraum_von") or study.get("zeitraum_bis"):
+    _zr = f"{study.get('zeitraum_von') or '…'}–{study.get('zeitraum_bis') or '…'}"
+    _by = corpus[corpus["ausschlussgrund"].isin(TIME_REASONS)]["ausschlussgrund"].value_counts()
+    st.info(f"**Studienzeitraum {_zr}:** {_n_time} Beiträge ausgeschlossen "
+            f"({', '.join(f'{k.replace(chr(95), chr(32))}: {v}' for k, v in _by.items()) or '—'}). "
+            f"Jahre aus relativen Angaben ('vor 3 Jahren') sind auf ± 1 Jahr genau — Grenzfälle "
+            f"im Tab 'Ausgeschlossen' prüfen.")
 konz = author_concentration(corpus)
 
 k1, k2, k3, k4, k5 = st.columns(5)
