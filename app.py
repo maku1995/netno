@@ -130,11 +130,18 @@ def safe_str(x) -> str:
         return ""
 
 
+_JAMO_RE = re.compile(r"[\u3131-\u318e]+")
+_JAMO_SPLIT_RE = re.compile(r"([\u3131-\u318e]+)")
+
+
 def norm_ws(t: str) -> str:
     """Whitespace normalisieren, Zero-Width-Zeichen entfernen."""
     t = safe_str(t)
     t = t.replace("\u200b", "").replace("\ufeff", "").replace("\xa0", " ")
-    t = unicodedata.normalize("NFKC", t)
+    # NFKC, aber koreanische Einzel-Jamo ('ㅋㅋ', 'ㅠㅠ' = Lachen/Weinen) unverändert lassen —
+    # NFKC macht daraus unlesbare Verbindungs-Jamo
+    t = "".join(seg if _JAMO_RE.fullmatch(seg) else unicodedata.normalize("NFKC", seg)
+                for seg in _JAMO_SPLIT_RE.split(t) if seg)
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
@@ -2727,7 +2734,12 @@ def apply_time_filter(corpus: pd.DataFrame, study: dict) -> pd.DataFrame:
         return df
     jahr = pd.to_numeric(df["jahr"], errors="coerce")
     ok = df["qualitaet"] == "ok"
+    # 'frühestens' (Erscheinungsjahr des Videos/Artikels): nach oben offen. Liegt es vor dem
+    # Zeitraum, ist das echte Jahr unbekannt — dann wie 'ohne Datum' behandeln
+    lower_only = df.get("jahr_genauigkeit", pd.Series("", index=df.index)).eq("frühestens")
     if von:
+        unknown = lower_only & (jahr < von)
+        jahr = jahr.mask(unknown)
         m = ok & (jahr < von)
         df.loc[m, ["qualitaet", "ausschlussgrund"]] = ["ausgeschlossen", "vor_zeitraum"]
     if bis:
@@ -2817,6 +2829,34 @@ def canonical_page_url(u: str) -> str:
     return host + path + ("?" + "&".join(f"{k}={v}" for k, v in sorted(q)) if q else "")
 
 
+def link_companion_files(files: dict, file_meta: dict) -> List[Tuple[str, str]]:
+    """Export (TXT/CSV) und gespeicherte Seite mit gleichem Dateinamen gehören zusammen:
+    'South_Korea_youtube_airbus_03.txt' + '….mhtml'. Der Export hat die Kommentare, die Seite
+    die URL, den Titel und das Abrufdatum — die werden in den Export übernommen."""
+    def stem(n):
+        return re.sub(r"\s*\(\d+\)$", "", re.sub(FILE_EXT_RE, "", n, flags=re.I)).strip().lower()
+    pages = {stem(n): n for n, f in files.items() if "table_records" not in f}
+    linked = []
+    for n, f in files.items():
+        if "table_records" not in f:
+            continue
+        pg = pages.get(stem(n))
+        if not pg:
+            continue
+        m, pm = file_meta.get(n, {}), file_meta.get(pg, {})
+        for k in ("url", "thread_titel"):
+            if not safe_str(m.get(k)) or (k == "thread_titel" and m.get(k, "").startswith("YouTube-Video ")):
+                if safe_str(pm.get(k)):
+                    m[k] = pm[k]
+        if pm.get("seiten_jahr"):
+            m["seiten_jahr"] = pm["seiten_jahr"]
+        if pm.get("abrufdatum") and m.get("abrufdatum_aus_seite") is None:
+            m["abrufdatum"], m["abrufdatum_aus_seite"] = pm["abrufdatum"], True
+        m["begleitdatei"], pm["ersetzt_durch"] = pg, n
+        linked.append((n, pg))
+    return linked
+
+
 def find_duplicate_files(files: dict, extractions: dict, file_meta: dict,
                          min_overlap: float = 0.8) -> List[dict]:
     """Doppelt gespeicherte Diskussionen finden (viele Researcher, verschiedene Dateinamen).
@@ -2840,6 +2880,12 @@ def find_duplicate_files(files: dict, extractions: dict, file_meta: dict,
             ha, hb = files[a].get("sha256"), files[b].get("sha256")
             if ha and ha == hb:
                 art, wert = "identische Datei", "100%"
+            elif (file_meta.get(a) or {}).get("ersetzt_durch") == b or \
+                    (file_meta.get(b) or {}).get("ersetzt_durch") == a:
+                pg = a if (file_meta.get(a) or {}).get("ersetzt_durch") == b else b
+                if n_com[pg] <= n_com[b if pg == a else a]:
+                    art, wert = "gespeicherte Seite zum Export (gleicher Name)", \
+                        f"{n_com[pg]} vs. {n_com[b if pg == a else a]} Kommentare"
             else:
                 A, B = keys[a], keys[b]
                 small = min(len(A), len(B))
@@ -2864,10 +2910,23 @@ def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
         text, dmeta, enc = "", {}, "tabelle"
         entry = {"html": "", "encoding": enc, "warn": warn,
                                 "table_records": recs}
+    elif name.lower().endswith(".txt") and not re.search(
+            rb"<(?:html|body|div|p|article)[\s>]", raw[:20000], re.I):
+        recs, warn = read_text_export(raw, name)
+        text, dmeta, enc = "", {}, "textexport"
+        dmeta_tab = {}
+        entry = {"html": "", "encoding": enc, "warn": warn, "table_records": recs,
+                 "platform": "TXT-Export"}
     else:
         text, dmeta, enc, warn = load_document(raw, name)
         entry = {"html": text, "encoding": enc, "warn": warn}
     entry["sha256"] = file_fingerprint(raw)
+    seiten_jahr = ""
+    if text:
+        _mu = re.search(r'itemprop="(?:uploadDate|datePublished)"\s+content="((?:19|20)\d\d)', text) or \
+            re.search(r'"(?:uploadDate|publishDate|datePublished)"\s*:\s*"((?:19|20)\d\d)', text) or \
+            re.search(r"(?:发布时间|发布于)[：:]?\s*((?:19|20)\d\d)", text)
+        seiten_jahr = _mu.group(1) if _mu else ""
     # MHTML liefert Quell-URL, Seitentitel und Abrufdatum frei Haus —
     # genau die Felder, die das Quellenregister sonst per Hand braucht.
     fm = parse_filename_meta(name)
@@ -2894,7 +2953,9 @@ def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
         "plattform": "", "thread_titel": safe_str(dmeta.get("thread_titel")),
         "url": safe_str(dmeta.get("url")),
         "abrufdatum": abruf,
-        "quelle": {"mhtml": "MHTML/HTML manuell", "tabelle": "CSV/Excel-Export"}.get(
+        "seiten_jahr": seiten_jahr,
+        "quelle": {"mhtml": "MHTML/HTML manuell", "tabelle": "CSV/Excel-Export",
+                   "textexport": "TXT-Export"}.get(
             enc, "HTML manuell"),
         "archiv": "",
         "strategie": "auto", "selector": "",
@@ -2998,11 +3059,98 @@ def read_table_comments(raw: bytes, filename: str) -> Tuple[List[dict], dict, Li
     return recs, mapping, warn
 
 
+# ── Text-Export (.txt) ───────────────────────────────────────────────────────
+# Kommentar-Exporter (z. B. YouTube-Plugins) schreiben Blöcke wie
+#   Author: @name / Content: … (mehrzeilig) / Author URL: …   getrennt durch '---###---'.
+TXT_FIELD_KEYS = {
+    "author": ["author", "autor", "user", "username", "name", "nutzer", "用户", "作者", "昵称"],
+    "text": ["content", "comment", "text", "message", "body", "kommentar", "inhalt", "评论",
+             "内容"],
+    "date": ["date", "time", "published", "datum", "zeit", "commenttime", "时间", "日期"],
+    "likes": ["likes", "like count", "likecount", "votes", "score", "点赞", "赞"],
+    "reply_to": ["reply to", "replyto", "in reply to", "parent", "antwort auf", "回复"],
+    "url": ["url", "link", "comment url"],
+}
+TXT_META_KEYS = {"author url", "authorurl", "author link", "author avatar", "authoravatar",
+                 "avatar", "profile", "profile url", "channel", "channel url", "id", "comment id",
+                 "parent id", "parentid", "reply count", "replycount", "replies", "video id",
+                 "videoid", "export time", "exporttime", "location", "ip"}
+_TXT_SEP_RE = re.compile(r"^\s*(?:-{3,}#{2,}-{3,}|={5,}|-{5,}|\*{5,}|#{5,})\s*$", re.M)
+
+
+def _txt_key(k: str) -> str:
+    kk = re.sub(r"[^\w ]", "", k.strip().lower())
+    for field, names in TXT_FIELD_KEYS.items():
+        if kk in names or kk.replace(" ", "") in [n.replace(" ", "") for n in names]:
+            return field
+    return "_" + kk if kk else ""
+
+
+def read_text_export(raw: bytes, filename: str) -> Tuple[List[dict], List[str]]:
+    """.txt -> Datensätze. Erkennt Kommentar-Exporte (Schlüssel: Wert-Blöcke); sonst gilt der
+    ganze Text als ein Beitrag (z. B. kopierter WeChat-/Blog-Artikel), lang -> Abschnitte."""
+    txt, _enc, warn = decode_bytes(raw)
+    txt = txt.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    blocks = [b for b in _TXT_SEP_RE.split(txt) if b.strip()]
+    key_re = re.compile(r"^\s*([A-Za-zÄÖÜäöü\u4e00-\u9fff][\w \u4e00-\u9fff]{0,24}?)\s*[:：]\s?(.*)$")
+    recs: List[dict] = []
+    structured = 0
+    for b in blocks:
+        fields: Dict[str, str] = {}
+        cur = ""
+        for line in b.split("\n"):
+            m = key_re.match(line)
+            f = _txt_key(m.group(1)) if m else ""
+            # Bekannte Schlüssel beginnen immer ein neues Feld; unbekannte ('Note: …') nur
+            # außerhalb des Kommentartexts, sonst sind sie Teil des Texts
+            if m and f and (not f.startswith("_") or f[1:] in TXT_META_KEYS or cur != "text"):
+                cur = f
+                fields[cur] = m.group(2)
+            elif cur:
+                fields[cur] = fields[cur] + "\n" + line
+        if "text" in fields and ("author" in fields or "date" in fields):
+            structured += 1
+            text = norm_ws(fields["text"])
+            if not text:
+                continue
+            r = _rec(text, "", safe_str(fields.get("author")).strip().lstrip("'"),
+                     safe_str(fields.get("date")).strip(), len(recs),
+                     "antwort" if safe_str(fields.get("reply_to")).strip() else "beitrag",
+                     safe_str(fields.get("reply_to")).strip(),
+                     _likes_int(safe_str(fields.get("likes")).strip()))
+            r["url"] = safe_str(fields.get("url")).strip() if "url" in fields else ""
+            recs.append(r)
+    if structured >= max(2, len(blocks) // 2):
+        n_date = sum(1 for r in recs if r["date_raw"])
+        warn.insert(0, f"Text-Export erkannt: {len(recs)} Kommentare aus {len(blocks)} Blöcken"
+                       f" ({sum(1 for r in recs if r['author'])} mit Autor, {n_date} mit Datum)")
+        if not n_date:
+            warn.append("Export enthält KEIN Kommentardatum — Jahr unbekannt; der Studienzeitraum "
+                        "greift hier nur über die Einstellung 'ohne Datum'")
+        if not any(r.get("reply_to") for r in recs):
+            warn.append("Export enthält keine Antwortstruktur — alle Beiträge gelten als Kommentare")
+        return recs, warn
+    # Freitext: ein Beitrag (ggf. in Abschnitte geteilt)
+    body = txt.strip()
+    if not body:
+        return [], warn + ["Textdatei leer"]
+    parts = split_long_text(body) if len(body) > 2 * REPORT_CHUNK_CHARS else [norm_ws(body)]
+    for i, t in enumerate(parts):
+        r = _rec(norm_ws(t), "", "", "", i, "eroeffnungsbeitrag")
+        if len(parts) > 1:
+            r["teil"] = f"{i + 1}/{len(parts)}"
+        recs.append(r)
+    warn.insert(0, f"Freitext ohne Kommentarstruktur: als ein Beitrag übernommen"
+                   + (f" ({len(parts)} Abschnitte)" if len(parts) > 1 else "")
+                   + " — Autor und Datum bitte im Quellenregister ergänzen")
+    return recs, warn
+
+
 def _yes(v) -> bool:
     return safe_str(v).strip().lower() in ("yes", "ja", "true", "1", "y", "wahr", "x")
 
 
-def table_extraction(recs: List[dict], warn: List[str]) -> dict:
+def table_extraction(recs: List[dict], warn: List[str], platform: str = "CSV/Excel-Export") -> dict:
     """Tabellen-Datensätze in das Ergebnisformat von extract_comments bringen."""
     w = list(warn)
     if not recs:
@@ -3010,7 +3158,7 @@ def table_extraction(recs: List[dict], warn: List[str]) -> dict:
     elif not any(r["author"] for r in recs):
         w.append("Keine Autorenspalte erkannt — N pro Autor nicht verfügbar")
     return {"comments": recs, "strategy_used": "tabelle", "confidence": 0.95 if recs else 0.0,
-            "warnings": w, "thread_title": "", "url": "", "platform": "CSV/Excel-Export",
+            "warnings": w, "thread_title": "", "url": "", "platform": platform,
             "attempts": [{"strategie": "tabelle", "treffer": len(recs), "konfidenz": 0.95}],
             "angegebene_gesamtzahl": None}
 
@@ -3189,7 +3337,9 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
     _posts = ok[(ok["beitragsart"] != "bericht") & ~is_followup_part(ok)]
     named = _posts[_posts["autor"] != ""]
     likes = pd.to_numeric(ok["likes"], errors="coerce").fillna(0)
-    jahre = pd.to_numeric(ok["jahr"], errors="coerce").dropna().astype(int)
+    # 'frühestens'-Jahre (nur Erscheinungsjahr der Quelle bekannt) nicht als Kommentarjahr zählen
+    _yr = ok["jahr"].where(ok.get("jahr_genauigkeit", pd.Series("", index=ok.index)) != "frühestens")
+    jahre = pd.to_numeric(_yr, errors="coerce").dropna().astype(int)
     _lang = ok["sprache"]
     if presort is not None and len(presort) and "sprache_ki" in presort.columns:
         _ki = ok[["kommentar_id"]].merge(presort[["kommentar_id", "sprache_ki"]], how="left")
@@ -3403,7 +3553,9 @@ def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stu
         out[f] = ok["felder"].apply(lambda d, f=f: safe_str(d.get(f))).values
     out["Username"] = (ok["autor"] if klarname else ok["autor_pseudonym"]).replace("", "(ohne Namen)").values
     out["Datum"] = ok["datum"].where(ok["datum"] != "", ok["datum_roh"]).values
-    out["Jahr"] = ok["jahr"].values
+    _jg = ok["jahr_genauigkeit"] if "jahr_genauigkeit" in ok.columns else pd.Series("", index=ok.index)
+    out["Jahr"] = [f"ab {j}" if g == "frühestens" and safe_str(j) else j
+                   for j, g in zip(ok["jahr"].values, _jg.values)]
     out["Beitragsart"] = ok["beitragsart"].replace(
         {"bericht": "Bericht/Artikel", "eroeffnungsbeitrag": "Eröffnungsbeitrag"}).values
     out["Teil"] = ok["teil"].values if "teil" in ok.columns else ""
@@ -3527,6 +3679,9 @@ def build_corpus(file_results: List[dict], salt: str,
             reply_to = safe_str(c.get("reply_to"))
             datum = parse_date_loose(c.get("date_raw"))
             jahr, jahr_gen = estimate_year(datum, c.get("date_raw"), fr.get("abrufdatum"))
+            if not jahr and fr.get("seiten_jahr"):
+                # Export ohne Kommentardatum: Kommentare können nicht älter sein als das Video
+                jahr, jahr_gen = safe_str(fr.get("seiten_jahr")), "frühestens"
             rows.append({
                 "kommentar_id": cid,
                 "datei": fname,
@@ -6726,6 +6881,10 @@ if uploads:
         new += 1
     if new:
         st.success(f"{new} Datei(en) eingelesen.")
+        for _exp, _pg in link_companion_files(SS["files"], SS["file_meta"]):
+            st.info(f"**{_exp}** übernimmt URL, Titel und Abrufdatum aus **{_pg}** "
+                    f"(gleicher Dateiname). Die Seite selbst wird im Datei-Check als Doppel "
+                    f"angezeigt, wenn sie weniger Kommentare enthält.")
     if skipped:
         SS.setdefault("dupe_skipped", {}).update({a: b for a, b in skipped})
 if SS.get("dupe_skipped"):
@@ -6752,7 +6911,8 @@ with c1:
         for i, (name, f) in enumerate(SS["files"].items(), 1):
             meta = SS["file_meta"][name]
             if "table_records" in f:
-                SS["extractions"][name] = table_extraction(f["table_records"], f["warn"])
+                SS["extractions"][name] = table_extraction(f["table_records"], f["warn"],
+                                                           f.get("platform", "CSV/Excel-Export"))
             else:
                 SS["extractions"][name] = extract_comments(
                     f["html"], strategy=meta.get("strategie", "auto"),
@@ -6989,6 +7149,7 @@ if st.button("Korpus erzeugen", type="primary"):
                              "thread_titel": m["thread_titel"] or ex.get("thread_title", ""),
                              "url": m["url"] or ex.get("url", ""),
                              "abrufdatum": m["abrufdatum"],
+                             "seiten_jahr": m.get("seiten_jahr", ""),
                              "quelle": m.get("quelle", "manuell"),
                              "archiv": m.get("archiv", ""), "extraction": ex})
     corpus, stats = build_corpus(file_results, SS["salt"], excl,
