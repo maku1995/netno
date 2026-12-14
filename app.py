@@ -1564,6 +1564,160 @@ def _sx_phpbb(soup) -> List[dict]:
     return out
 
 
+# ── Artikel / Flight Report (der Bericht selbst, nicht nur die Kommentare) ─────
+REPORT_CHUNK_CHARS = 1600     # Ziel je Abschnitt: codierbar, in einer Excel-Zelle lesbar
+REPORT_MIN_CHARS = 600        # kürzer = kein Bericht, nur Teaser
+_ARTICLE_SKIP = re.compile(r"(comment|respond|reply|related|share|social|newsletter|promo|"
+                           r"advert|ad-|ads|sponsor|disclaimer|caption|author-box|subscribe|"
+                           r"cookie|nav|breadcrumb|footer|sidebar|widget|tags)", re.I)
+_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube"}
+
+
+def _cls_id(el) -> str:
+    return " ".join(el.get("class") or []) + " " + safe_str(el.get("id"))
+
+
+def _article_container(soup):
+    """Readability-light: das Element mit dem meisten Fließtext in direkten Absätzen,
+    außerhalb von Kommentar-, Navigations- und Werbebereichen."""
+    best, best_score = None, 0
+    for el in soup.find_all(["div", "article", "section", "main"]):
+        # eigene Klasse prüfen; bei Vorfahren nur Kommentarbereiche (Layout-Klassen wie
+        # 'row-has-sidebar' umschließen oft auch den Artikel)
+        if _ARTICLE_SKIP.search(_cls_id(el)) or any(
+                re.search(r"comment|respond", _cls_id(a), re.I)
+                for a in el.parents if a.name not in ("html", "body", "[document]")):
+            continue
+        score = sum(len(c.get_text(" ", strip=True)) for c in el.find_all(
+            ["p", "h2", "h3", "h4", "ul", "ol", "blockquote"], recursive=False))
+        if score > best_score:
+            best, best_score = el, score
+    return best if best_score >= REPORT_MIN_CHARS else None
+
+
+def _article_blocks(container) -> List[Tuple[str, str]]:
+    """(art, text) in Lesereihenfolge; art = 'h' (Zwischenüberschrift) oder 'p'."""
+    out = []
+    for el in container.find_all(["p", "h2", "h3", "h4", "li", "blockquote"]):
+        anc = []
+        for a in el.parents:
+            if a is container:
+                break
+            anc.append(a)
+        if any(a.name in ("blockquote", "li") for a in anc):
+            continue                       # kommt als Ganzes über den Elternblock
+        if any(_ARTICLE_SKIP.search(_cls_id(a)) for a in anc + [el]):
+            continue
+        t = norm_ws(el.get_text(" ", strip=True))
+        if len(t) < 3:
+            continue
+        out.append(("h" if el.name in ("h2", "h3", "h4") else "p", t))
+    return out
+
+
+_CONCLUSION_RE = re.compile(r"^(conclusion|fazit|verdict|summary|bottom line|final thoughts|"
+                            r"zusammenfassung|abschließend|résumé|conclusión|conclusione)\b", re.I)
+_AD_PARA_RE = re.compile(r"(read our (full )?review|affiliate|sponsored|anzeige|werbung|"
+                         r"sign-?up bonus|subscribe to our newsletter|newsletter abonnieren)", re.I)
+
+
+def clean_report_blocks(blocks: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Werbe-/Affiliate-Anhänge abschneiden: Nach dem Fazit-Abschnitt endet der Bericht an der
+    nächsten Überschrift; einzelne Werbeabsätze fallen raus, leere Überschriften auch."""
+    out, in_concl = [], False
+    for kind, t in blocks:
+        if kind == "h":
+            if in_concl:
+                break
+            in_concl = bool(_CONCLUSION_RE.search(t))
+        elif _AD_PARA_RE.search(t):
+            continue
+        out.append((kind, t))
+    return [b for i, b in enumerate(out)
+            if b[0] == "p" or (i + 1 < len(out) and out[i + 1][0] == "p")]
+
+
+def chunk_report(blocks: List[Tuple[str, str]], target: int = REPORT_CHUNK_CHARS) -> List[str]:
+    """Abschnitte an Zwischenüberschriften und Absatzgrenzen; Überschrift bleibt am Abschnitt."""
+    chunks, cur = [], []
+
+    def size():
+        return sum(len(x) for x in cur)
+
+    for kind, t in blocks:
+        if kind == "h" and size() >= 300:
+            chunks.append(cur)
+            cur = []
+        if kind == "p" and cur and size() + len(t) > target:
+            chunks.append(cur)
+            cur = []
+        cur.append(f"## {t}" if kind == "h" else t)
+    if cur:
+        chunks.append(cur)
+    return ["\n".join(c) for c in chunks if sum(len(x) for x in c) >= 40]
+
+
+def split_long_text(text: str, target: int = REPORT_CHUNK_CHARS) -> List[str]:
+    """Langen Eröffnungsbeitrag (Forum-Trip-Report) an Absatz-, notfalls Satzgrenzen teilen."""
+    paras = [p.strip() for p in re.split(r"\n+", safe_str(text)) if p.strip()]
+    if len(paras) <= 1:
+        paras = re.split(r"(?<=[.!?])\s+", safe_str(text))
+    return chunk_report([("p", p) for p in paras], target)
+
+
+def _extract_article(soup) -> List[dict]:
+    cont = _article_container(soup)
+    if cont is None:
+        return []
+    chunks = chunk_report(clean_report_blocks(_article_blocks(cont)))
+    if not chunks or sum(len(c) for c in chunks) < REPORT_MIN_CHARS:
+        return []
+    author = ""
+    for sel, attr in (("meta[name=author]", "content"), ("[rel=author]", None),
+                      (".author-name, .byline .author, .entry-author, .post-author-name, "
+                       ".td-post-author-name, .article-author", None)):
+        el = soup.select_one(sel)
+        if el is not None:
+            author = safe_str(el.get(attr)) if attr else _txt(el)
+            if author and not author.startswith("http"):
+                break
+            author = ""
+    if not author:
+        site = soup.select_one("meta[property='og:site_name']")
+        author = f"{safe_str(site.get('content'))} (Redaktion)" if site is not None and site.get("content") else "Autor:in des Berichts"
+    date = ""
+    for sel, attr in (("meta[property='article:published_time']", "content"),
+                      ("meta[itemprop='datePublished']", "content"), ("time[datetime]", "datetime")):
+        el = soup.select_one(sel)
+        if el is not None and el.get(attr):
+            date = safe_str(el.get(attr))
+            break
+    if not date:
+        for sel, attr in (("link[rel=canonical]", "href"), ("meta[property='og:url']", "content")):
+            el = soup.select_one(sel)
+            m = re.search(r"/((?:19|20)\d\d)/(\d\d)/(\d\d)/", safe_str(el.get(attr)) if el else "")
+            if m:
+                date = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+                break
+    if not date:
+        date = _page_year(soup)
+    n = len(chunks)
+    out = []
+    for i, c in enumerate(chunks):
+        r = _rec(c, "", author, date, i, "bericht")
+        r["teil"] = f"{i + 1}/{n}"
+        out.append(r)
+    return out
+
+
+def _is_article_page(soup) -> bool:
+    og = soup.select_one("meta[property='og:type']")
+    return bool((og is not None and "article" in safe_str(og.get("content")).lower())
+                or soup.select_one("meta[property='article:published_time']")
+                or soup.select_one("article.post, article.type-post, body.single-post, "
+                                   "body.single, .article-content, .entry-content"))
+
+
 STRUCTURED_EXTRACTORS = [
     ("YouTube", "ytd-comment-view-model, ytd-comment-renderer", _sx_youtube),
     ("wpForo", "div.wpforo-post .wpforo-post-content", _sx_wpforo),
@@ -1948,10 +2102,37 @@ def extract_comments(html_text: str, strategy: str = "auto",
         return result
 
     name, comments, conf, warns = max(attempts, key=lambda a: (a[2], len(a[1])))
+    warns = list(warns)
+    # Flight Reports / Blogartikel: der Bericht selbst ist Datenmaterial, nicht nur die Kommentare
+    has_op = any(c.get("role") in ("eroeffnungsbeitrag", "bericht") for c in comments)
+    if not has_op and result.get("platform") not in _FORUM_READERS:
+        try:
+            a_soup = _soup(html_text)
+            for tag in a_soup.find_all(["script", "style", "noscript"]):
+                tag.decompose()
+            if _is_article_page(a_soup):
+                art = _extract_article(a_soup)
+                if art:
+                    comments = art + [dict(c, order=c.get("order", 0) + len(art)) for c in comments]
+                    warns.insert(0, f"Bericht/Artikel übernommen: {len(art)} Abschnitte, "
+                                    f"{sum(len(a['text']) for a in art):,} Zeichen".replace(",", "."))
+        except Exception as e:
+            warns.append(f"Artikeltext nicht lesbar: {e}")
+    # Lange Eröffnungsbeiträge (Trip Reports im Forum) in Abschnitte teilen
+    split = []
+    for c in comments:
+        if c.get("role") == "eroeffnungsbeitrag" and len(safe_str(c.get("text"))) > 2 * REPORT_CHUNK_CHARS:
+            parts = split_long_text(c["text"])
+            for i, t in enumerate(parts):
+                split.append(dict(c, text=t, teil=f"{i + 1}/{len(parts)}"))
+            warns.insert(0, f"Langer Eröffnungsbeitrag in {len(parts)} Abschnitte geteilt")
+        else:
+            split.append(c)
+    comments = split
     result["comments"] = comments
     result["strategy_used"] = name
     result["confidence"] = round(float(conf), 2)
-    result["warnings"] = list(warns)
+    result["warnings"] = warns
     tried = {a[0] for a in attempts}
     result["angegebene_gesamtzahl"] = _declared_total(soup)
     # Maschinelle Übersetzung durch die Plattform (Reddit '?tl=de'): Wortlaut ist dann NICHT
@@ -2005,7 +2186,7 @@ CORPUS_COLUMNS = [
     "kommentar_id", "datei", "community", "markt", "forum", "bezug", "thread_nr",
     "plattform", "thread_titel", "url",
     "position", "beitragsart", "autor", "autor_pseudonym", "antwort_auf", "antwort_auf_pseudonym",
-    "likes", "datum_roh", "datum", "jahr", "jahr_genauigkeit", "sprache", "sprache_quelle",
+    "likes", "teil", "datum_roh", "datum", "jahr", "jahr_genauigkeit", "sprache", "sprache_quelle",
     "zeichen", "woerter", "text", "zitierter_text", "ist_zitatantwort",
     "dupe_status", "dupe_ref", "qualitaet", "ausschlussgrund", "extraktion_strategie",
     "extraktion_konfidenz",
@@ -2425,6 +2606,13 @@ def frames_to_xlsx(sheets: Dict[str, pd.DataFrame]) -> bytes:
     return buf.getvalue()
 
 
+def is_followup_part(df: pd.DataFrame) -> pd.Series:
+    """Abschnitte 2…n eines geteilten Berichts/Eröffnungsbeitrags (für Zählungen je Beitrag)."""
+    if "teil" not in df.columns:
+        return pd.Series(False, index=df.index)
+    return df["teil"].fillna("").astype(str).str.match(r"^(?:[2-9]|\d{2,})/\d+$")
+
+
 def _user_stats_by(ok: pd.DataFrame, keys: List[str]) -> pd.DataFrame:
     """Kommentare, Nutzer und Konzentration je Gruppe."""
     rows = []
@@ -2462,10 +2650,11 @@ def build_user_stats(corpus: pd.DataFrame, klarname: bool = False,
                      presort: Optional[pd.DataFrame] = None) -> Dict[str, pd.DataFrame]:
     """Wie viele Kommentare stammen von wie vielen Nutzern — gesamt und je Markt/Quelle/Bezug,
     nach der Vorsortierung zusätzlich je Thema."""
-    ok = corpus[corpus["qualitaet"] == "ok"].copy()
+    ok_all = corpus[corpus["qualitaet"] == "ok"].copy()
     for c in ("markt", "forum", "bezug"):
-        ok[c] = ok[c].replace("", "Unbekannt")
-    ok = ok.rename(columns={"forum": "quelle"})
+        ok_all[c] = ok_all[c].replace("", "Unbekannt")
+    ok_all = ok_all.rename(columns={"forum": "quelle"})
+    ok = ok_all[~is_followup_part(ok_all)]     # Bericht in 12 Abschnitten = 1 Beitrag
     out = {
         "Gesamt": _user_stats_by(ok, []),
         "je Markt": _user_stats_by(ok, ["markt"]),
@@ -2475,7 +2664,7 @@ def build_user_stats(corpus: pd.DataFrame, klarname: bool = False,
     }
     if presort is not None and len(presort):
         ps = presort[["kommentar_id", "themen"]].explode("themen").dropna()
-        t = ok.merge(ps, on="kommentar_id")
+        t = ok_all.merge(ps, on="kommentar_id")
         if len(t):
             out["je Thema"] = _user_stats_by(t.rename(columns={"themen": "thema"}), ["thema"])
             out["je Thema und Markt"] = _user_stats_by(
@@ -2518,7 +2707,9 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
     """Kennzahlen für Bericht und Präsentation. Jede Zahl hat eine eindeutige Basis —
     Kommentare mit mehreren Themen werden in Summen nie doppelt gezählt."""
     ok = corpus[corpus["qualitaet"] == "ok"]
-    named = ok[ok["autor"] != ""]
+    _bericht = ok[ok["beitragsart"] == "bericht"] if "beitragsart" in ok.columns else ok.iloc[0:0]
+    _posts = ok[(ok["beitragsart"] != "bericht") & ~is_followup_part(ok)]
+    named = _posts[_posts["autor"] != ""]
     likes = pd.to_numeric(ok["likes"], errors="coerce").fillna(0)
     jahre = pd.to_numeric(ok["jahr"], errors="coerce").dropna().astype(int)
     _lang = ok["sprache"]
@@ -2530,8 +2721,8 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
     declared = {k: v for k, v in (declared or {}).items() if v}
     n_decl = sum(declared.values())
 
-    funnel = [("Beiträge aus den Quellen extrahiert", len(corpus)),
-              ("nach Bereinigung analysierbar (ohne Dubletten, Müll, Zitate)", len(ok))]
+    funnel = [("Beiträge und Berichtsabschnitte extrahiert", len(corpus)),
+              ("nach Bereinigung analysierbar (ohne Dubletten, Müll, Bots)", len(ok))]
     rel = None
     if presort is not None and len(presort):
         rel = ok.merge(presort, on="kommentar_id")
@@ -2540,7 +2731,8 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
         funnel.append(("davon einem Oberthema zugeordnet", int((rel["themen"].apply(len) > 0).sum())))
 
     kpis = [
-        ("Kommentare analysiert", _fmt_int(len(ok)), f"aus {_fmt_int(len(corpus))} extrahierten Beiträgen"),
+        ("Kommentare analysiert", _fmt_int(len(_posts)),
+         f"Nutzerbeiträge ohne Berichte; {_fmt_int(len(ok))} Analyseeinheiten insgesamt"),
         ("Quellen", _fmt_int(ok["datei"].nunique()), "Threads, Videos, Artikel"),
         ("Plattformen", _fmt_int(ok["forum"].replace("", "Unbekannt").nunique()),
          ", ".join(sorted(ok["forum"].replace("", "Unbekannt").unique()))[:120]),
@@ -2553,12 +2745,16 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
          if len(ok) else ""),
         ("Zeitraum", f"{jahre.min()}–{jahre.max()}" if len(jahre) else "–",
          f"{len(jahre.unique())} Jahre abgedeckt" if len(jahre) else "kein Datum erkannt"),
-        ("Antworten", f"{(ok['beitragsart'] == 'antwort').mean():.0%}" if len(ok) else "–",
+        ("Antworten", f"{(_posts['beitragsart'] == 'antwort').mean():.0%}" if len(_posts) else "–",
          "Anteil Beiträge, die auf andere antworten — Diskussion statt Monolog"),
         ("Likes", _fmt_int(likes.sum()), "Zustimmung zu den analysierten Kommentaren"),
         ("Sprachen", _fmt_int(len(langs.drop("unbekannt", errors="ignore"))),
          ", ".join(f"{k} {v}" for k, v in langs.head(6).items())),
     ]
+    if len(_bericht):
+        kpis.insert(1, ("Berichte & Artikel", _fmt_int(_bericht["datei"].nunique()),
+                        f"vollständig ausgewertet, in {_fmt_int(len(_bericht))} thematische "
+                        f"Abschnitte geteilt · {_fmt_int(_bericht['woerter'].sum())} Wörter"))
     if n_decl:
         kpis.append(("Diskussionsumfang der Quellen", _fmt_int(n_decl),
                      "Kommentare laut Quellseiten (nur Seiten mit Angabe) — Reichweite, nicht Basis"))
@@ -2724,7 +2920,9 @@ def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stu
     out["Username"] = (ok["autor"] if klarname else ok["autor_pseudonym"]).replace("", "(ohne Namen)").values
     out["Datum"] = ok["datum"].where(ok["datum"] != "", ok["datum_roh"]).values
     out["Jahr"] = ok["jahr"].values
-    out["Beitragsart"] = ok["beitragsart"].values
+    out["Beitragsart"] = ok["beitragsart"].replace(
+        {"bericht": "Bericht/Artikel", "eroeffnungsbeitrag": "Eröffnungsbeitrag"}).values
+    out["Teil"] = ok["teil"].values if "teil" in ok.columns else ""
     out["Antwort auf"] = (ok["antwort_auf"] if klarname else ok["antwort_auf_pseudonym"]).values
     out["Likes"] = ok["likes"].values
     out["Sprache"] = ok["sprache_ki"].where(ok["sprache_ki"] != "", ok["sprache"]).apply(lang_name).values
@@ -2858,6 +3056,7 @@ def build_corpus(file_results: List[dict], salt: str,
                 "url": safe_str(c.get("url") or fr.get("url") or ex.get("url")),
                 "position": int(c.get("order", 0)) + 1,
                 "beitragsart": safe_str(c.get("role")) or "beitrag",
+                "teil": safe_str(c.get("teil")),
                 "autor": author,
                 "autor_pseudonym": pseudonymize(author, salt),
                 "antwort_auf": reply_to,
@@ -3988,7 +4187,10 @@ def build_presort_prompt(items: List[dict], study: dict, thread_title: str,
     for it in items:
         ctx = f' [reply to {it["reply_to"]}: "{it["parent"][:220]}"]' if it.get("parent") else \
               (f" [reply to {it['reply_to']}]" if it.get("reply_to") else "")
-        lines.append(f'{it["id"]}.{ctx} {it["text"][:1800]}')
+        tag = {"bericht": f" [REPORT/ARTICLE by the author, section {it.get('teil') or '1/1'}]",
+               "eroeffnungsbeitrag": " [OPENING POST" + (f", section {it['teil']}" if it.get("teil") else "") + "]",
+               }.get(it.get("art", ""), "")
+        lines.append(f'{it["id"]}.{tag}{ctx} {it["text"][:2400]}')
     bez_opts = ", ".join(f'"{v}"' for v in vals + [MIXED, UNKLAR])
     example_fields = "{" + ", ".join(f'"{f["feld"]}": "..."' for f in study.get("felder", [])) + "}"
     return f"""{_study_header(study)}
@@ -4108,7 +4310,8 @@ def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
         if not rows:
             return {}
         items = [{"id": i + 1, "text": r["text"], "reply_to": r["antwort_auf"],
-                  "parent": r["parent"]} for i, r in enumerate(rows)]
+                  "parent": r["parent"], "art": r.get("beitragsart", ""), "teil": r.get("teil", "")}
+                 for i, r in enumerate(rows)]
         # Übersetzungen kosten Output-Tokens: grob 1 Token je 3 Zeichen (CJK: je Zeichen ~1)
         tr_budget = 0 if not _tgt else sum(
             min(len(r["text"]), 1800) // (1 if r["sprache"] in ("zh", "ja", "ko") else 3)
