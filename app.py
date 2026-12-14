@@ -289,11 +289,26 @@ def unpack_mhtml(raw: bytes) -> Tuple[str, dict, List[str]]:
     html_text = exact if exact else (largest or "")
     if not html_text:
         return "", meta, warn + ["MHTML enthaelt keinen lesbaren HTML-Teil"]
+    meta["thread_titel"] = _clean_title(meta.get("thread_titel", ""), html_text)
     if exact is None and n_html > 1:
         warn.append(f"MHTML: Hauptdokument nicht eindeutig ({n_html} HTML-Teile) — "
                     f"groesster Teil verwendet")
     warn.append(f"MHTML entpackt ({n_html} HTML-Teile, {len(html_text)} Zeichen genutzt)")
     return html_text, meta, warn
+
+
+_C1_FIX = {chr(c): bytes([c]).decode("cp1252", "replace") for c in range(0x80, 0xA0)}
+
+
+def _clean_title(subj: str, html_text: str) -> str:
+    """Chrome schreibt den Titel als MIME-Header; Umlaute/Sonderzeichen kommen dabei teils
+    kaputt an ('Dreamliner20:=20r/…?=', '\x91Club Suite\x92'). Dann den <title> der Seite nehmen."""
+    t = safe_str(subj)
+    m = re.search(r"<title[^>]*>(.*?)</title>", html_text[:300000], re.S | re.I)
+    page = norm_ws(html_module.unescape(m.group(1))) if m else ""
+    if (not t or "=?" in t or "?=" in t or re.search(r"=[0-9A-F]{2}", t)) and page:
+        t = page
+    return "".join(_C1_FIX.get(ch, ch) for ch in t)[:250]
 
 
 def unwrap_quoted_printable(text: str) -> str:
@@ -1346,14 +1361,49 @@ def _rec(text, quoted, author, date, order, role="beitrag", reply_to="", likes="
     return r
 
 
+def _page_year(soup) -> str:
+    """Erscheinungsjahr des Artikels — für Kommentar-Daten ohne Jahr ('6 August 05:27')."""
+    for sel, attr in (("meta[property='article:published_time']", "content"),
+                      ("meta[itemprop='datePublished']", "content"), ("time[datetime]", "datetime"),
+                      ("link[rel=canonical]", "href"), ("meta[property='og:url']", "content")):
+        el = soup.select_one(sel)
+        m = re.search(r"(?<!\d)(19\d\d|20\d\d)(?:[-/]\d\d)", safe_str(el.get(attr)) if el else "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _wp_body(art) -> Tuple[str, str]:
+    """Kommentartext. Klassische Themes haben kein .comment-content — dann die Absätze
+    des comment-body ohne Autor-, Meta- und Antworten-Blöcke."""
+    el = art.select_one(".comment-content, .comment-text, .comment-entry")
+    if el is not None:
+        return _body_text(el)
+    node = _copy.copy(art)
+    for junk in node.select(".comment-author, .comment-meta, .commentmetadata, "
+                            ".comment-metadata, .reply, .comment-reply-link, ul.children, "
+                            ".comment-awaiting-moderation"):
+        junk.decompose()
+    return _extract_quotes(node)
+
+
 def _sx_wordpress(soup) -> List[dict]:
     out = []
+    year = _page_year(soup)
     for art in soup.select("article.comment-body, div.comment-body"):
         li = art.find_parent("li", class_=re.compile(r"\bcomment\b"))
         author = _txt(art.select_one(".comment-author .fn, .comment-author cite, .fn"))
+        author = re.sub(r"\s+(says|sagt|schreibt):?$", "", author, flags=re.I)
         t = art.select_one(".comment-metadata time, time")
-        date = (t.get("datetime") if t is not None else "") or _txt(art.select_one(".comment-metadata"))
-        text, quoted = _body_text(art.select_one(".comment-content") or art.find("p"))
+        date = (t.get("datetime") if t is not None else "")
+        if not date:
+            main = art.select_one(".comment_date_main")
+            tm = _txt(art.select_one(".comment_time"))
+            date = (f"{_txt(main)} {year} {tm}".strip() if main is not None
+                    else _txt(art.select_one(".comment-metadata, .comment-meta")))
+            if year and main is None and date and not re.search(r"\b(19|20)\d\d\b", date):
+                date = f"{date} {year}"
+        text, quoted = _wp_body(art)
         reply_to = ""
         if li is not None:
             parent_li = li.find_parent("li", class_=re.compile(r"\bcomment\b"))
@@ -1449,18 +1499,94 @@ def _sx_youtube(soup) -> List[dict]:
 
 
 # (Name, Erkennung als CSS-Selektor, Leser). Reihenfolge = Priorität.
+def _sx_reddit(soup) -> List[dict]:
+    """Neues Reddit (shreddit). Eröffnungsbeitrag + alle geladenen Kommentare mit
+    Antwortstruktur, Score als Likes. Nur was im Browser aufgeklappt war, ist im Speicher."""
+    out = []
+    post = soup.find("shreddit-post")
+    if post is not None:
+        body = post.select_one("[slot=text-body]")
+        title = safe_str(post.get("post-title"))
+        text, quoted = _body_text(body) if body is not None else ("", "")
+        sep = " " if re.search(r"[.?!:]$", title) else ". "
+        text = norm_ws(f"{title}{sep}{text}" if title and text else (text or title))
+        if text:
+            out.append(_rec(text, quoted, safe_str(post.get("author")),
+                            safe_str(post.get("created-timestamp")), 0, "eroeffnungsbeitrag",
+                            "", _likes_int(safe_str(post.get("score")))))
+    for c in soup.find_all("shreddit-comment"):
+        body = None
+        for d in c.find_all(attrs={"slot": "comment"}):
+            if d.find_parent("shreddit-comment") is c:
+                body = d
+                break
+        if body is None:
+            continue                       # gelöscht/entfernt: kein eigener Text
+        text, quoted = _body_text(body)
+        parent = c.find_parent("shreddit-comment")
+        reply_to = safe_str(parent.get("author")) if parent is not None else ""
+        r = _rec(text, quoted, safe_str(c.get("author")), safe_str(c.get("created")), len(out),
+                 "antwort" if parent is not None else "beitrag", reply_to,
+                 _likes_int(safe_str(c.get("score"))))
+        if c.get("permalink"):
+            r["url"] = "https://www.reddit.com" + safe_str(c.get("permalink")).split("?")[0]
+        if text:
+            out.append(r)
+    return out
+
+
+def _sx_phpbb(soup) -> List[dict]:
+    """phpBB (airliners.net u. v. a.). Datum aus dem Beitragskopf (p.author), nicht aus
+    'Joined' im Profil; Zitate ('X wrote:') werden zu 'Antwort auf'."""
+    out = []
+    for post in soup.select("div.post"):
+        content = post.select_one("div.postbody div.content")
+        if content is None:
+            continue
+        author = _txt(post.select_one(".postprofile .username, .postprofile .username-coloured, "
+                                      "p.author .username, p.author .username-coloured"))
+        head = post.select_one("p.author")
+        date = ""
+        if head is not None:
+            ts = head.select_one("time[datetime]")
+            sp = head.select_one(".timestamp[title], span[title]")
+            date = (ts.get("datetime") if ts is not None else "") or \
+                   (safe_str(sp.get("title")) if sp is not None else "") or \
+                   re.sub(r"^.*?»\s*", "", _txt(head))
+        cite = content.select_one("blockquote cite")
+        reply_to = re.sub(r"\s+(wrote|schrieb|a écrit|escribió):?.*$", "", _txt(cite),
+                          flags=re.I) if cite is not None else ""
+        text, quoted = _body_text(content)
+        if text:
+            out.append(_rec(text, quoted, author, date, len(out),
+                            "antwort" if reply_to else ("eroeffnungsbeitrag" if not out else "beitrag"),
+                            reply_to))
+    return out
+
+
 STRUCTURED_EXTRACTORS = [
     ("YouTube", "ytd-comment-view-model, ytd-comment-renderer", _sx_youtube),
     ("wpForo", "div.wpforo-post .wpforo-post-content", _sx_wpforo),
     ("vBulletin", "div[id^=post_message_]", _sx_vbulletin),
+    ("Reddit", "shreddit-comment", _sx_reddit),
+    ("phpBB", "div.post div.postbody div.content", _sx_phpbb),
     ("WordPress-Kommentare", "article.comment-body .comment-content, "
-                             "div.comment-body .comment-content", _sx_wordpress),
+                             "div.comment-body .comment-content, "
+                             "li.comment div.comment-body .comment-author", _sx_wordpress),
 ]
 
 
 def _declared_total(soup) -> Optional[int]:
     """Von der Seite angegebene Gesamtzahl der Kommentare (z. B. YouTube '10.253 Kommentare').
     Damit wird sichtbar, welcher Anteil der Diskussion überhaupt gespeichert wurde."""
+    post = soup.find("shreddit-post")
+    if post is not None and safe_str(post.get("comment-count")).isdigit():
+        return int(post.get("comment-count"))
+    for el in soup.select(".post-comments-heading, #comments h2, #comments h3, .comments-area h2"):
+        m = re.search(r"(\d[\d.,]*)\s*(comments?|kommentare?|responses|antworten)", _txt(el), re.I) \
+            or re.search(r"(?:comments?|kommentare?)\s*\((\d[\d.,]*)\)", _txt(el), re.I)
+        if m:
+            return int(re.sub(r"[.,]", "", m.group(1)))
     for sel in ("ytd-comments-header-renderer #count", "h2#count", ".comments-title",
                 "#comments-title", ".wpf-topic-stat-replies"):
         el = soup.select_one(sel)
@@ -1828,6 +1954,20 @@ def extract_comments(html_text: str, strategy: str = "auto",
     result["warnings"] = list(warns)
     tried = {a[0] for a in attempts}
     result["angegebene_gesamtzahl"] = _declared_total(soup)
+    # Maschinelle Übersetzung durch die Plattform (Reddit '?tl=de'): Wortlaut ist dann NICHT
+    # der Originalton der Nutzer — für Netnographie ein Methodenproblem, also laut melden.
+    _sp = soup.find("shreddit-post")
+    _perma = safe_str(_sp.get("permalink")) if _sp is not None else ""
+    if re.search(r"[?&]tl=[a-z]{2}", _perma) or soup.find(attrs={"is-comment-translated": "true"}):
+        result["maschinell_uebersetzt"] = (re.search(r"tl=([a-z]{2})", _perma) or [None, "?"])[1]
+        result["warnings"].insert(0, f"Von der Plattform maschinell übersetzt "
+                                     f"(Sprache: {result['maschinell_uebersetzt']}) — kein Originalton")
+    # Weitere Seiten im Thread/Kommentarbereich?
+    _pag = soup.select_one(".pagination, .navigation--comments, .pagination-comments, "
+                           ".page-numbers, .pagenav")
+    if _pag is not None and re.search(r"\b2\b", _txt(_pag)):
+        result["warnings"].append("Seite hat weitere Seiten (Pagination) — nur die gespeicherte "
+                                  "Seite ist enthalten; Folgeseiten separat speichern (_02, _03 …)")
     if plat and name != "structured":
         # Plattform nur als bestaetigt melden, wenn ihr Selektor auch gegriffen hat.
         result["platform"] = plat[0] if name == "platform" else f"vermutet: {plat[0]}"
@@ -1938,6 +2078,11 @@ def pseudonymize(author: str, salt: str) -> str:
     return "U" + h[:6].upper()
 
 
+# Automatische Moderations-Konten: keine Nutzerstimme, würde Nutzer- und Kommentarzahlen aufblähen
+BOT_AUTHOR_RE = re.compile(r"^(AutoModerator|.*-ModTeam|.*[_-]bot|bot[_-].*|"
+                           r"RemindMeBot|sneakpeekbot|WikiSummarizerBot)$", re.I)
+
+
 def is_junk(text: str) -> str:
     """Gibt einen Ausschlussgrund zurück oder ''."""
     t = norm_ws(text)
@@ -1971,6 +2116,43 @@ MIXED_ALIASES = ("mixed", "mix", "both", "beide", "vs", "vergleich")
 FILE_EXT_RE = r"\.(html?|mhtml|mht|txt|csv|xlsx|xls)$"
 
 
+# Gleiche Märkte/Quellen in verschiedenen Schreibweisen ('DE' vs. 'Germany', 'Youtube' vs.
+# 'YouTube') würden in jeder Statistik als zwei Einträge auftauchen.
+MARKET_ALIASES = {
+    "de": "Germany", "ger": "Germany", "deu": "Germany", "deutschland": "Germany",
+    "uk": "UK", "gb": "UK", "gbr": "UK", "united kingdom": "UK", "great britain": "UK",
+    "us": "USA", "usa": "USA", "united states": "USA",
+    "es": "Spain", "esp": "Spain", "spanien": "Spain", "fr": "France", "fra": "France",
+    "frankreich": "France", "it": "Italy", "ita": "Italy", "nl": "Netherlands",
+    "ch": "Switzerland", "at": "Austria", "ca": "Canada", "mx": "Mexico", "br": "Brazil",
+    "in": "India", "ind": "India", "indien": "India", "jp": "Japan", "jpn": "Japan",
+    "kr": "South Korea", "kor": "South Korea", "korea": "South Korea", "cn": "China",
+    "chn": "China", "ph": "Philippines", "phl": "Philippines", "sg": "Singapore",
+    "au": "Australia", "aus": "Australia", "ae": "UAE", "uae": "UAE",
+}
+SOURCE_ALIASES = {
+    "youtube": "YouTube", "yt": "YouTube", "reddit": "Reddit", "flyertalk": "FlyerTalk",
+    "flyertalk forums": "FlyerTalk", "airlinersnet": "Airliners.net", "airliners": "Airliners.net",
+    "airliners net": "Airliners.net", "headofpoints": "Head for Points",
+    "headforpoints": "Head for Points", "head for points": "Head for Points",
+    "flightradar24": "Flightradar24", "fr24": "Flightradar24",
+    "one mile at a time": "One Mile at a Time", "one mile at a time forum": "One Mile at a Time",
+    "omaat": "One Mile at a Time", "tripadvisor": "Tripadvisor", "facebook": "Facebook",
+    "instagram": "Instagram", "tiktok": "TikTok", "x": "X", "twitter": "X",
+}
+
+
+def canonical_market(m: str) -> str:
+    m = safe_str(m)
+    return MARKET_ALIASES.get(m.lower(), m[:1].upper() + m[1:] if m else m)
+
+
+def canonical_source(f: str) -> str:
+    f = safe_str(f)
+    key = f.lower().strip()
+    return SOURCE_ALIASES.get(key) or SOURCE_ALIASES.get(re.sub(r"[^a-z0-9]", "", key)) or f
+
+
 def parse_filename_meta(filename: str) -> dict:
     """Zerlegt den Dateinamen. 'bezug_token' ist das rohe Bezugs-Stück; aufgelöst wird es
     erst mit dem Studien-Setup (resolve_bezug), damit spätere Änderungen am Setup greifen."""
@@ -1985,6 +2167,8 @@ def parse_filename_meta(filename: str) -> dict:
         out.update(markt=parts[0], forum=" ".join(parts[1:-1]), bezug_token=parts[-1], thread_nr=nr)
     else:
         out.update(markt=parts[0], forum=" ".join(parts[1:]), thread_nr=nr)
+    out["markt_roh"], out["forum_roh"] = out["markt"], out["forum"]
+    out["markt"], out["forum"] = canonical_market(out["markt"]), canonical_source(out["forum"])
     return out
 
 
@@ -2086,8 +2270,23 @@ def bezug_aliases(study: dict) -> Dict[str, str]:
 
 
 def resolve_bezug(token: str, study: dict) -> str:
+    """Exakter Treffer zuerst; sonst Kürzel als Teilstring ('boeing787' → Boeing,
+    'a350-900' → Airbus). Enthält das Stück Kürzel mehrerer Werte → Mixed."""
     t = safe_str(token)
-    return bezug_aliases(study).get(t.lower(), t) if t else ""
+    if not t:
+        return ""
+    al = bezug_aliases(study)
+    if t.lower() in al:
+        return al[t.lower()]
+    low = re.sub(r"[^a-z0-9]", "", t.lower())
+    hits = {w["wert"] for w in study.get("bezug_werte", [])
+            for k in w["kuerzel"] + [w["wert"].lower()]
+            if len(re.sub(r"[^a-z0-9]", "", k)) >= 3 and re.sub(r"[^a-z0-9]", "", k) in low}
+    if len(hits) == 1:
+        return hits.pop()
+    if len(hits) > 1 or any(m in low for m in ("mixed", "mix", "gemischt", "both", "beide")):
+        return MIXED
+    return t
 
 
 def study_context_block(study: dict) -> str:
@@ -2624,6 +2823,8 @@ def build_corpus(file_results: List[dict], salt: str,
         for c in ex.get("comments", []):
             text = norm_ws(c.get("text"))
             grund = is_junk(text)
+            if not grund and BOT_AUTHOR_RE.search(safe_str(c.get("author"))):
+                grund = "bot_moderation"
             if not grund:
                 for pat in custom_pats:
                     if pat.search(text):
@@ -5910,6 +6111,13 @@ for name, f in SS["files"].items():
                      + " | ".join(ex.get("warnings", []))[:200],
     })
 pf_df = pd.DataFrame(pf_rows)
+
+_mt = [n for n, ex in SS["extractions"].items() if ex.get("maschinell_uebersetzt")]
+if _mt:
+    st.warning(f"**{len(_mt)} Datei(en) wurden von der Plattform maschinell übersetzt** "
+               f"(z. B. Reddit mit '?tl=de' in der Adresse): {', '.join(_mt)}. Das ist nicht der "
+               f"Originalton der Nutzer — Ironie, Slang und Fachbegriffe sind geglättet. "
+               f"Seite ohne '?tl=…' bzw. mit 'Original anzeigen' neu speichern.")
 
 n_shell = int((pf_df["Status"] == "JS-HUELLE").sum())
 if n_shell:
