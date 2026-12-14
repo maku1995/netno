@@ -604,6 +604,7 @@ _LANG_STOP = {
     # Hindi in lateinischer Schrift ("Hinglish") — auf YouTube aus Indien die Regel, nicht die Ausnahme
     "hi": {"hai","nahi","nahin","bhi","mein","aur","kya","bahut","tha","hain","yeh","woh","kuch","accha","acha","ekdum","sahi","bhai","kar","raha","rahe","hota","wala","wali"},
     "id": {"yang","dan","tidak","ini","itu","dengan","untuk","saya","ada","juga","sangat","sudah","bisa","kalau","karena"},
+    "ca": {"els","amb","per","més","una","seient","del","dels","nostre","mai","tant","gràcies","aquest","aquesta","molt","però","perquè","també","quan","sempre"},
 }
 
 # Nicht-lateinische Schriften: eindeutig über Unicode-Blöcke (Reihenfolge = Priorität)
@@ -623,7 +624,7 @@ _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\u3400-\u4dbf]")
 
 LANG_NAMES = {
     "de": "Deutsch", "en": "Englisch", "fr": "Französisch", "es": "Spanisch", "it": "Italienisch",
-    "nl": "Niederländisch", "pl": "Polnisch", "pt": "Portugiesisch", "tl": "Filipino/Tagalog",
+    "nl": "Niederländisch", "ca": "Katalanisch", "pl": "Polnisch", "pt": "Portugiesisch", "tl": "Filipino/Tagalog",
     "hi": "Hindi", "id": "Indonesisch", "ko": "Koreanisch", "ja": "Japanisch", "zh": "Chinesisch",
     "bn": "Bengalisch", "pa": "Panjabi", "gu": "Gujarati", "ta": "Tamil", "te": "Telugu",
     "kn": "Kannada", "ml": "Malayalam", "th": "Thai", "ar": "Arabisch", "he": "Hebräisch",
@@ -2403,7 +2404,7 @@ CORPUS_COLUMNS = [
     "kommentar_id", "datei", "community", "markt", "forum", "bezug", "thread_nr",
     "plattform", "thread_titel", "url",
     "position", "beitragsart", "autor", "autor_pseudonym", "antwort_auf", "antwort_auf_pseudonym",
-    "likes", "teil", "datum_roh", "datum", "jahr", "jahr_genauigkeit", "sprache", "sprache_quelle",
+    "likes", "teil", "medium", "abschnitt", "datum_roh", "datum", "jahr", "jahr_genauigkeit", "sprache", "sprache_quelle",
     "zeichen", "woerter", "text", "zitierter_text", "ist_zitatantwort",
     "dupe_status", "dupe_ref", "qualitaet", "ausschlussgrund", "extraktion_strategie",
     "extraktion_konfidenz",
@@ -2522,7 +2523,7 @@ def is_junk(text: str) -> str:
 MIXED = "Mixed"
 UNKLAR = "Unklar"
 MIXED_ALIASES = ("mixed", "mix", "both", "beide", "vs", "vergleich")
-FILE_EXT_RE = r"\.(html?|mhtml|mht|txt|csv|xlsx|xls)$"
+FILE_EXT_RE = r"\.(html?|mhtml|mht|txt|srt|vtt|csv|xlsx|xls)$"
 
 
 # Gleiche Märkte/Quellen in verschiedenen Schreibweisen ('DE' vs. 'Germany', 'Youtube' vs.
@@ -2620,12 +2621,21 @@ def parse_filename_meta(filename: str) -> dict:
     if len(parts) < 2:
         return out
     nr = parts.pop() if parts[-1].isdigit() and len(parts) >= 3 else ""
+    titel = ""
+    # 'US_YouTube_boeing787_Hows_it_going_everyone_Tod': nach bekannter Quelle folgt der Bezug,
+    # der Rest ist ein (abgeschnittener) Videotitel — sonst würde 'Tod' zum Bezug
+    if len(parts) >= 5 and not nr and (parts[1].lower() in SOURCE_ALIASES or
+                                       re.sub(r"[^a-z0-9]", "", parts[1].lower()) in SOURCE_ALIASES):
+        titel = " ".join(parts[3:])
+        parts = parts[:3]
     if len(parts) >= 3:
         out.update(markt=parts[0], forum=" ".join(parts[1:-1]), bezug_token=parts[-1], thread_nr=nr)
     else:
         out.update(markt=parts[0], forum=" ".join(parts[1:]), thread_nr=nr)
     out["markt_roh"], out["forum_roh"] = out["markt"], out["forum"]
     out["markt"], out["forum"] = canonical_market(out["markt"]), canonical_source(out["forum"])
+    if titel:
+        out["titel"] = titel
     return out
 
 
@@ -2834,7 +2844,8 @@ def link_companion_files(files: dict, file_meta: dict) -> List[Tuple[str, str]]:
     'South_Korea_youtube_airbus_03.txt' + '….mhtml'. Der Export hat die Kommentare, die Seite
     die URL, den Titel und das Abrufdatum — die werden in den Export übernommen."""
     def stem(n):
-        return re.sub(r"\s*\(\d+\)$", "", re.sub(FILE_EXT_RE, "", n, flags=re.I)).strip().lower()
+        n = re.sub(r"\s*\(\d+\)$", "", re.sub(FILE_EXT_RE, "", n, flags=re.I)).strip().lower()
+        return re.sub(r"[_ -]+(transcript|transkript)$", "", n)
     pages = {stem(n): n for n, f in files.items() if "table_records" not in f}
     linked = []
     for n, f in files.items():
@@ -2852,7 +2863,9 @@ def link_companion_files(files: dict, file_meta: dict) -> List[Tuple[str, str]]:
             m["seiten_jahr"] = pm["seiten_jahr"]
         if pm.get("abrufdatum") and m.get("abrufdatum_aus_seite") is None:
             m["abrufdatum"], m["abrufdatum_aus_seite"] = pm["abrufdatum"], True
-        m["begleitdatei"], pm["ersetzt_durch"] = pg, n
+        m["begleitdatei"] = pg
+        if "transcript" not in f:       # Transkript ergänzt die Seite, ersetzt sie nicht
+            pm["ersetzt_durch"] = n
         linked.append((n, pg))
     return linked
 
@@ -2910,13 +2923,23 @@ def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
         text, dmeta, enc = "", {}, "tabelle"
         entry = {"html": "", "encoding": enc, "warn": warn,
                                 "table_records": recs}
-    elif name.lower().endswith(".txt") and not re.search(
+    elif name.lower().endswith((".txt", ".srt", ".vtt")) and not re.search(
             rb"<(?:html|body|div|p|article)[\s>]", raw[:20000], re.I):
-        recs, warn = read_text_export(raw, name)
-        text, dmeta, enc = "", {}, "textexport"
+        _fm0 = parse_filename_meta(name)
+        _txt0 = decode_bytes(raw)[0]
         dmeta_tab = {}
-        entry = {"html": "", "encoding": enc, "warn": warn, "table_records": recs,
-                 "platform": "TXT-Export"}
+        if name.lower().endswith((".srt", ".vtt")) or \
+                looks_like_transcript(_txt0, _fm0.get("forum", ""), name):
+            recs, _hdr, warn, _tr = read_transcript(raw)
+            text, enc = "", "transkript"
+            dmeta = {"url": _hdr.get("url", ""), "thread_titel": _hdr.get("titel", "")}
+            entry = {"html": "", "encoding": enc, "warn": warn, "table_records": recs,
+                     "platform": "Video-Transkript", "transcript": _tr}
+        else:
+            recs, warn = read_text_export(raw, name)
+            text, dmeta, enc = "", {}, "textexport"
+            entry = {"html": "", "encoding": enc, "warn": warn, "table_records": recs,
+                     "platform": "TXT-Export"}
     else:
         text, dmeta, enc, warn = load_document(raw, name)
         entry = {"html": text, "encoding": enc, "warn": warn}
@@ -2946,6 +2969,11 @@ def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
             dmeta["thread_titel"] = fm["titel"]
         elif fm.get("video_id"):
             dmeta["thread_titel"] = f"YouTube-Video {fm['video_id']}"
+    if enc == "transkript":
+        if not dmeta.get("thread_titel") and fm.get("titel"):
+            dmeta["thread_titel"] = fm["titel"] + " …"
+        if not fm["forum"] and "youtu" in safe_str(dmeta.get("url")):
+            fm["forum"] = "YouTube"
     meta = ({
         "community": (fm["forum"] or re.sub(FILE_EXT_RE, "", name, flags=re.I))[:60],
         "markt": fm["markt"], "forum": fm["forum"], "bezug_token": fm["bezug_token"],
@@ -2955,7 +2983,7 @@ def ingest_upload(name: str, raw: bytes) -> Tuple[dict, dict]:
         "abrufdatum": abruf,
         "seiten_jahr": seiten_jahr,
         "quelle": {"mhtml": "MHTML/HTML manuell", "tabelle": "CSV/Excel-Export",
-                   "textexport": "TXT-Export"}.get(
+                   "textexport": "TXT-Export", "transkript": "Video-Transkript"}.get(
             enc, "HTML manuell"),
         "archiv": "",
         "strategie": "auto", "selector": "",
@@ -3146,6 +3174,287 @@ def read_text_export(raw: bytes, filename: str) -> Tuple[List[dict], List[str]]:
     return recs, warn
 
 
+# ── Video-Transkripte ────────────────────────────────────────────────────────
+# Ein Transkript ist EINE Stimme (Creator). Es wird wie ein Flight Report behandelt: thematische
+# Abschnitte als Analyseeinheiten (Beitragsart 'bericht'), getrennt von Nutzerkommentaren gezählt.
+_TS_LINE_RE = re.compile(r"^\s*\[?\(?((?:\d{1,2}:)?\d{1,2}:\d{2})(?:[.,]\d+)?\]?\)?\s*[-–]?\s*(.*)$")
+_SRT_TIME_RE = re.compile(r"^\s*((?:\d{1,2}:)?\d{1,2}:\d{2})[.,]\d+\s*-->")
+_TR_MARKER_RE = re.compile(r"\[(?:music|musik|música|musica|musique|applaus|applause|aplausos|"
+                           r"laughter|lachen|gelächter|risas|rires|risos|音乐|笑声|음악|박수|"
+                           r"inaudible|unverständlich|__)\]", re.I)
+TRANSCRIPT_HEADER_KEYS = {"title": "titel", "titel": "titel", "channel": "kanal", "kanal": "kanal",
+                          "url": "url", "link": "url", "video url": "url",
+                          "transcript language": "sprache", "language": "sprache",
+                          "sprache": "sprache", "published": "datum", "upload date": "datum",
+                          "date": "datum", "datum": "datum"}
+TRANSCRIPT_SEG_WORDS = 260      # Regel-Zerlegung: Zielgröße eines Abschnitts in Wörtern
+
+
+def _ts_seconds(ts: str) -> int:
+    parts = [int(x) for x in ts.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def _fmt_ts(sec: Optional[int]) -> str:
+    if sec is None:
+        return ""
+    h, m, s_ = sec // 3600, (sec % 3600) // 60, sec % 60
+    return f"{h}:{m:02d}:{s_:02d}" if h else f"{m:02d}:{s_:02d}"
+
+
+def looks_like_transcript(txt: str, forum: str = "", filename: str = "") -> bool:
+    head = txt[:4000]
+    if re.search(r"^\s*(transcript language|transkript)\s*:", head, re.I | re.M):
+        return True
+    if len(re.findall(r"^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]", head, re.M)) >= 3:
+        return True
+    if len(_SRT_TIME_RE.findall(head)) >= 2 or head.lstrip().startswith("WEBVTT"):
+        return True
+    has_comment_blocks = re.search(r"^\s*(author|autor)\s*:", head, re.I | re.M) and \
+        re.search(r"^\s*(content|comment|text)\s*:", head, re.I | re.M)
+    if has_comment_blocks:
+        return False
+    if len(_TR_MARKER_RE.findall(txt)) >= 2:
+        return True
+    return bool(re.search(r"transcript|transkript", filename, re.I)) or \
+        canonical_source(forum) in ("YouTube", "TikTok", "Bilibili", "Douyin", "Instagram")
+
+
+def parse_transcript(txt: str) -> Tuple[dict, List[Tuple[Optional[int], str]], int, List[int]]:
+    """-> (Kopfdaten, Zeilen [(Sekunde|None, Text)], Anzahl Marker, Zeilenindizes mit Szenenwechsel).
+    Marker wie [Musik] werden entfernt, markieren aber Szenenwechsel (gute Schnittstellen)."""
+    txt = txt.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    header: Dict[str, str] = {}
+    raw_lines = txt.split("\n")
+    i = 0
+    while i < len(raw_lines) and i < 12:
+        m = re.match(r"^\s*([A-Za-zÄÖÜäöü ]{2,24})\s*:\s*(.+)$", raw_lines[i])
+        if m and m.group(1).strip().lower() in TRANSCRIPT_HEADER_KEYS:
+            header[TRANSCRIPT_HEADER_KEYS[m.group(1).strip().lower()]] = m.group(2).strip()
+            i += 1
+            continue
+        if not raw_lines[i].strip() and header:
+            i += 1
+            continue
+        break
+    body = raw_lines[i:]
+    n_markers = 0
+    breaks: List[int] = []
+    lines: List[Tuple[Optional[int], str]] = []
+
+    def add(sec, t):
+        nonlocal n_markers
+        found = len(_TR_MARKER_RE.findall(t))
+        if found:
+            n_markers += found
+            if lines:
+                breaks.append(len(lines))
+        t = norm_ws(_TR_MARKER_RE.sub(" ", t).replace(">>", " "))
+        if t:
+            lines.append((sec, t))
+
+    timed = sum(1 for l in body[:200] if _TS_LINE_RE.match(l) and re.match(r"^\s*\[?\(?\d", l))
+    srt = any(_SRT_TIME_RE.match(l) for l in body[:200])
+    if srt:
+        cur = None
+        for l in body:
+            m = _SRT_TIME_RE.match(l)
+            if m:
+                cur = _ts_seconds(m.group(1))
+            elif l.strip() and not l.strip().isdigit() and not l.startswith(("WEBVTT", "NOTE", "Kind:", "Language:")):
+                add(cur, re.sub(r"<[^>]+>", "", l))
+    elif timed >= 3:
+        for l in body:
+            m = _TS_LINE_RE.match(l)
+            if m and re.match(r"^\s*\[?\(?\d", l):
+                add(_ts_seconds(m.group(1)), m.group(2))
+            elif l.strip():
+                add(lines[-1][0] if lines else None, l)
+    else:
+        # Fließtext: an Satzzeichen teilen; Auto-Untertitel ohne Satzzeichen in ~25-Wort-Stücke
+        flat = " ".join(l.strip() for l in body if l.strip())
+        pieces = re.split(r"(\[[^\]]{1,20}\])", flat)
+        for pc in pieces:
+            if _TR_MARKER_RE.fullmatch(pc.strip() or "x"):
+                add(None, pc)
+                continue
+            sents = [x for x in re.split(r"(?<=[.!?。！？])\s+", pc) if x.strip()]
+            for sent in sents:
+                w = sent.split()
+                for k in range(0, len(w), 25):
+                    add(None, " ".join(w[k:k + 25]))
+    return header, lines, n_markers, breaks
+
+
+def transcript_rule_segments(lines: List[Tuple[Optional[int], str]], breaks: List[int],
+                             target: int = TRANSCRIPT_SEG_WORDS) -> List[int]:
+    """Startindizes der Abschnitte: bevorzugt an Szenenwechseln ([Musik]) oder Satzenden,
+    sobald ein Abschnitt lang genug ist; spätestens bei 1,6 × Zielgröße."""
+    starts, words = [0], 0
+    bset = set(breaks)
+    for i, (_, t) in enumerate(lines):
+        if i in bset and words >= target * 0.35:
+            starts.append(i)
+            words = 0
+        elif words >= target and re.search(r"[.!?。！？]$", lines[i - 1][1] if i else ""):
+            starts.append(i)
+            words = 0
+        elif words >= target * 1.6:
+            starts.append(i)
+            words = 0
+        words += word_count(t)
+    # zu kurzen Schlussabschnitt an den vorigen hängen
+    if len(starts) > 1 and sum(word_count(t) for _, t in lines[starts[-1]:]) < target * 0.3:
+        starts.pop()
+    return starts
+
+
+def transcript_records(lines, header: dict, starts: List[int], labels: Optional[List[str]] = None,
+                       url: str = "") -> List[dict]:
+    recs = []
+    starts = sorted(set(x for x in starts if 0 <= x < len(lines))) or [0]
+    if starts[0] != 0:
+        starts.insert(0, 0)
+    bounds = list(zip(starts, starts[1:] + [len(lines)]))
+    base = safe_str(url or header.get("url"))
+    for k, (a, b) in enumerate(bounds):
+        text = norm_ws(" ".join(t for _, t in lines[a:b]))
+        if not text:
+            continue
+        sec = lines[a][0]
+        r = _rec(text, "", safe_str(header.get("kanal")), safe_str(header.get("datum")), k, "bericht")
+        r["teil"] = f"{k + 1}/{len(bounds)}"
+        r["medium"] = "transkript"
+        lab = (labels[k] if labels and k < len(labels) else "") or ""
+        r["abschnitt"] = " · ".join(x for x in (f"ab {_fmt_ts(sec)}" if sec is not None else "", lab) if x)
+        if base and sec is not None and "youtube.com/watch" in base:
+            r["url"] = re.sub(r"[&?]t=\d+s?", "", base) + f"&t={sec}s"
+        recs.append(r)
+    return recs
+
+
+def read_transcript(raw: bytes) -> Tuple[List[dict], dict, List[str], dict]:
+    """-> (Datensätze, Kopfdaten, Warnungen, Rohdaten für die spätere KI-Zerlegung)"""
+    txt, _enc, warn = decode_bytes(raw)
+    header, lines, n_mark, breaks = parse_transcript(txt)
+    if not lines:
+        return [], header, warn + ["Transkript leer"], {}
+    starts = transcript_rule_segments(lines, breaks)
+    recs = transcript_records(lines, header, starts)
+    n_words = sum(word_count(t) for _, t in lines)
+    has_ts = any(sec is not None for sec, _ in lines)
+    punct = sum(1 for _, t in lines if re.search(r"[.!?。！？]", t)) / max(1, len(lines))
+    warn.insert(0, f"Video-Transkript: {n_words:,} Wörter → {len(recs)} Abschnitte nach Länge"
+                   f"{' und Szenenwechseln' if breaks else ''} (Regel). Für thematische Abschnitte: "
+                   f"'Transkripte mit KI zerlegen' im Datei-Check".replace(",", "."))
+    if not has_ts:
+        warn.append("Ohne Zeitstempel — Abschnitte lassen sich nicht direkt im Video anspringen")
+    if punct < 0.15 and n_words > 80:
+        warn.append("Automatische Untertitel ohne Satzzeichen — Wortlaut kann Hörfehler enthalten "
+                    "(z. B. '77-9' statt '787-9'); Zitate vor Verwendung am Video prüfen")
+    return recs, header, warn, {"lines": lines, "breaks": breaks, "header": header}
+
+
+def build_transcript_segment_prompt(lines, header: dict, study: dict, titel: str) -> str:
+    themes = ", ".join(t["thema"] for t in study.get("themen", []) if t.get("thema"))
+    body = "\n".join(f"L{i + 1}: {t}" for i, (_, t) in enumerate(lines))
+    return (
+        "Below is a video transcript, split into numbered lines (auto-captions: may lack "
+        "punctuation and contain mishearings). Split it into THEMATIC SECTIONS for a qualitative "
+        "research study. Do NOT rewrite, summarize or translate the text — only return where each "
+        "section starts.\n\n"
+        f"Video title: {titel or header.get('titel', '')}\nChannel: {header.get('kanal', '')}\n"
+        f"Study topic: {study.get('thema', '')}\n"
+        + (f"Study themes (orientation for good cut points, not a fixed list): {themes}\n" if themes else "")
+        + "\nRules:\n- A section = one coherent topic (e.g. seat, food, crew, lounge, boarding, "
+          "verdict). Typical length 60–400 words; do not cut mid-thought.\n"
+          "- Intro, channel promotion, subscribe/newsletter calls and sponsor reads are separate "
+          "sections with topic 'Intro/Outro' or 'Eigenwerbung'.\n"
+          "- 'type' classifies the WHOLE video: \"erfahrungsbericht\" (own flight/experience), "
+          "\"kabinentour\" (shows cabin without flying), \"werbung\" (airline/manufacturer "
+          "promotional film), \"news\" (news/explainer), \"sonstiges\".\n"
+          "- 'sponsored': true if the creator states the trip/video was paid or provided by the "
+          "airline; false if they state it was not; null if not mentioned.\n"
+          "- topic labels in German, max 4 words.\n\n"
+          'Return ONLY JSON: {"type": "...", "sponsored": null, "speaker": "creator name if '
+          'stated", "segments": [{"start": 1, "topic": "..."}, ...]}\n\n'
+        f"{body}")
+
+
+def segment_transcript_llm(tr: dict, study: dict, titel: str, cfg: dict, log: "RunLog",
+                           use_cache: bool = True) -> Optional[dict]:
+    """KI liefert nur Schnittstellen (Zeilennummern) + Themenlabel; der Text bleibt Originalton.
+    Rückgabe: {'starts': [...], 'labels': [...], 'art': ..., 'gesponsert': ...} oder None."""
+    lines = list(tr.get("lines") or [])
+    if not lines:
+        return None
+    # sehr lange Transkripte: Zeilen paarweise zusammenfassen (Prompt-Größe), Index-Abbildung merken
+    idx_map = list(range(len(lines)))
+    while len(lines) > 700:
+        merged, mp = [], []
+        for k in range(0, len(lines), 2):
+            pair = lines[k:k + 2]
+            merged.append((pair[0][0], " ".join(t for _, t in pair)))
+            mp.append(idx_map[k])
+        lines, idx_map = merged, mp
+    header = tr.get("header") or {}
+    prompt = build_transcript_segment_prompt(lines, header, study, titel)
+
+    def _valid(txt):
+        d = parse_json_loose(txt)
+        return isinstance(d, dict) and isinstance(d.get("segments"), list) and d["segments"]
+
+    try:
+        text, tok, cost, finish, cached = call_llm_cached(
+            prompt, "You segment transcripts for qualitative research. Return JSON only.",
+            max_tokens=1600, llm_cfg=cfg, validate=_valid, use_cache=use_cache)
+        log.account(tok, cost, cached)
+    except Exception as e:
+        log.add("Transkript", "fehler", str(e), titel)
+        return None
+    d = parse_json_loose(text)
+    if not _valid(text):
+        log.add("Transkript", "unparsbar", safe_str(text)[:300], titel)
+        return None
+    segs = []
+    for sg in d["segments"]:
+        try:
+            st_ = int(sg.get("start")) - 1
+        except (TypeError, ValueError):
+            continue
+        if 0 <= st_ < len(lines):
+            segs.append((st_, safe_str(sg.get("topic"))[:40]))
+    if not segs:
+        return None
+    segs = sorted(dict(segs).items())
+    if segs[0][0] != 0:
+        segs.insert(0, (0, segs[0][1] if segs[0][0] < 3 else "Einstieg"))
+    # Mini-Abschnitte (< 35 Wörter) an den vorigen hängen; Riesen-Abschnitte nach Länge teilen
+    wc = [word_count(t) for _, t in lines]
+    bounds = list(zip([a for a, _ in segs], [a for a, _ in segs[1:]] + [len(lines)]))
+    out = []
+    for (a, b), (_, lab) in zip(bounds, segs):
+        w = sum(wc[a:b])
+        if out and w < 35:
+            continue
+        if w > 2.5 * TRANSCRIPT_SEG_WORDS:
+            n = int(math.ceil(w / (1.5 * TRANSCRIPT_SEG_WORDS)))
+            acc, cut = 0, [a]
+            for k in range(a, b):
+                acc += wc[k]
+                if acc >= w / n * len(cut) and k + 1 < b and len(cut) < n:
+                    cut.append(k + 1)
+            out += [(c, lab + (f" ({j + 1})" if len(cut) > 1 else "")) for j, c in enumerate(cut)]
+        else:
+            out.append((a, lab))
+    art = safe_str(d.get("type")).lower()
+    return {"starts": [idx_map[a] for a, _ in out], "labels": [l for _, l in out],
+            "art": art if art in ("erfahrungsbericht", "kabinentour", "werbung", "news") else "sonstiges",
+            "gesponsert": d.get("sponsored"), "sprecher": safe_str(d.get("speaker"))}
+
+
 def _yes(v) -> bool:
     return safe_str(v).strip().lower() in ("yes", "ja", "true", "1", "y", "wahr", "x")
 
@@ -3155,7 +3464,7 @@ def table_extraction(recs: List[dict], warn: List[str], platform: str = "CSV/Exc
     w = list(warn)
     if not recs:
         w.append("0 Kommentare in der Tabelle")
-    elif not any(r["author"] for r in recs):
+    elif not any(r["author"] for r in recs) and platform not in ("Video-Transkript", "TXT-Export"):
         w.append("Keine Autorenspalte erkannt — N pro Autor nicht verfügbar")
     return {"comments": recs, "strategy_used": "tabelle", "confidence": 0.95 if recs else 0.0,
             "warnings": w, "thread_title": "", "url": "", "platform": platform,
@@ -3386,7 +3695,9 @@ def build_fact_sheet(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stud
          ", ".join(f"{k} {v}" for k, v in langs.head(6).items())),
     ]
     if len(_bericht):
-        kpis.insert(1, ("Berichte & Artikel", _fmt_int(_bericht["datei"].nunique()),
+        _has_tr = "medium" in _bericht.columns and (_bericht["medium"] == "transkript").any()
+        kpis.insert(1, ("Berichte, Artikel & Videos" if _has_tr else "Berichte & Artikel",
+                        _fmt_int(_bericht["datei"].nunique()),
                         f"vollständig ausgewertet, in {_fmt_int(len(_bericht))} thematische "
                         f"Abschnitte geteilt · {_fmt_int(_bericht['woerter'].sum())} Wörter"))
     if n_decl:
@@ -3556,9 +3867,12 @@ def build_export_long(corpus: pd.DataFrame, presort: Optional[pd.DataFrame], stu
     _jg = ok["jahr_genauigkeit"] if "jahr_genauigkeit" in ok.columns else pd.Series("", index=ok.index)
     out["Jahr"] = [f"ab {j}" if g == "frühestens" and safe_str(j) else j
                    for j, g in zip(ok["jahr"].values, _jg.values)]
-    out["Beitragsart"] = ok["beitragsart"].replace(
-        {"bericht": "Bericht/Artikel", "eroeffnungsbeitrag": "Eröffnungsbeitrag"}).values
+    _med = ok["medium"] if "medium" in ok.columns else pd.Series("", index=ok.index)
+    out["Beitragsart"] = [("Video-Transkript (Creator)" if m_ == "transkript" else
+                           {"bericht": "Bericht/Artikel", "eroeffnungsbeitrag": "Eröffnungsbeitrag"}
+                           .get(b_, b_)) for b_, m_ in zip(ok["beitragsart"].values, _med.values)]
     out["Teil"] = ok["teil"].values if "teil" in ok.columns else ""
+    out["Abschnitt"] = ok["abschnitt"].values if "abschnitt" in ok.columns else ""
     out["Antwort auf"] = (ok["antwort_auf"] if klarname else ok["antwort_auf_pseudonym"]).values
     out["Likes"] = ok["likes"].values
     out["Sprache"] = ok["sprache_ki"].where(ok["sprache_ki"] != "", ok["sprache"]).apply(lang_name).values
@@ -3696,6 +4010,8 @@ def build_corpus(file_results: List[dict], salt: str,
                 "position": int(c.get("order", 0)) + 1,
                 "beitragsart": safe_str(c.get("role")) or "beitrag",
                 "teil": safe_str(c.get("teil")),
+                "medium": safe_str(c.get("medium")),
+                "abschnitt": safe_str(c.get("abschnitt")),
                 "autor": author,
                 "autor_pseudonym": pseudonymize(author, salt),
                 "antwort_auf": reply_to,
@@ -4826,7 +5142,9 @@ def build_presort_prompt(items: List[dict], study: dict, thread_title: str,
     for it in items:
         ctx = f' [reply to {it["reply_to"]}: "{it["parent"][:220]}"]' if it.get("parent") else \
               (f" [reply to {it['reply_to']}]" if it.get("reply_to") else "")
-        tag = {"bericht": f" [REPORT/ARTICLE by the author, section {it.get('teil') or '1/1'}]",
+        tag = {"bericht": (f" [VIDEO TRANSCRIPT by the creator, section {it.get('teil') or '1/1'}]"
+                           if it.get("medium") == "transkript" else
+                           f" [REPORT/ARTICLE by the author, section {it.get('teil') or '1/1'}]"),
                "eroeffnungsbeitrag": " [OPENING POST" + (f", section {it['teil']}" if it.get("teil") else "") + "]",
                }.get(it.get("art", ""), "")
         lines.append(f'{it["id"]}.{tag}{ctx} {it["text"][:2400]}')
@@ -4949,7 +5267,8 @@ def presort_comments(corpus: pd.DataFrame, study: dict, cfg: dict, log: RunLog,
         if not rows:
             return {}
         items = [{"id": i + 1, "text": r["text"], "reply_to": r["antwort_auf"],
-                  "parent": r["parent"], "art": r.get("beitragsart", ""), "teil": r.get("teil", "")}
+                  "parent": r["parent"], "art": r.get("beitragsart", ""), "teil": r.get("teil", ""),
+                  "medium": r.get("medium", "")}
                  for i, r in enumerate(rows)]
         # Übersetzungen kosten Output-Tokens: grob 1 Token je 3 Zeichen (CJK: je Zeichen ~1)
         tr_budget = 0 if not _tgt else sum(
@@ -6780,7 +7099,7 @@ st.caption("Dateinamen-Schema: **Markt_Quelle_Bezug_Nummer** — Bezug = airbus,
            "`UK_FlyerTalk_Forums_mixed_2.mhtml`, `Japan_Reddit_boeing_1.csv`). Markt, Quelle und "
            "Bezug werden daraus übernommen und lassen sich im Datei-Check korrigieren.")
 
-uploads = st.file_uploader("Dateien", type=["html", "htm", "mhtml", "mht", "txt", "csv",
+uploads = st.file_uploader("Dateien", type=["html", "htm", "mhtml", "mht", "txt", "srt", "vtt", "csv",
                                             "xlsx", "xls"],
                            accept_multiple_files=True, label_visibility="collapsed")
 
@@ -6985,6 +7304,72 @@ if _dups:
                 SS[k].pop(d["Datei"], None)
         SS["corpus"], SS["results"] = None, None
         st.rerun()
+
+# Video-Transkripte: eine Stimme (Creator), thematisch in Abschnitte zerlegt — wie Flight Reports
+_tr_files = [n for n, f in SS["files"].items() if f.get("transcript")]
+if _tr_files and SS["extractions"]:
+    _tr_rows = []
+    for n in _tr_files:
+        _ki = SS["file_meta"][n].get("transkript_ki") or {}
+        _tr_rows.append({"Datei": n, "Zerlegung": "KI (thematisch)" if _ki else "Regel (Länge)",
+                         "Abschnitte": len(SS["files"][n].get("table_records", [])),
+                         "Videoart": _ki.get("art", "–"),
+                         "Gesponsert": {True: "ja", False: "nein"}.get(_ki.get("gesponsert"), "–"),
+                         "Themen": ", ".join(dict.fromkeys(
+                             re.sub(r"^ab [\d:]+ · ", "", safe_str(r.get("abschnitt")))
+                             for r in SS["files"][n].get("table_records", [])))[:160]})
+    with st.expander(f"Video-Transkripte ({len(_tr_files)}) — als Creator-Berichte, getrennt von "
+                     f"Nutzerkommentaren gezählt", expanded=True):
+        st.caption("Jeder Abschnitt wird wie ein Kommentar vorsortiert und kodiert (Themen, Valenz, "
+                   "Zusatzspalten), zählt aber als **Bericht** — sonst hätte ein einzelner Creator "
+                   "das Gewicht von zehn Passagieren. Der Text bleibt Originalwortlaut: Die KI "
+                   "liefert nur Schnittstellen und Themenlabel.")
+        st.dataframe(pd.DataFrame(_tr_rows), hide_index=True, width="stretch")
+        _ads = [r["Datei"] for r in _tr_rows if r["Videoart"] == "werbung"]
+        if _ads:
+            st.warning(f"**Werbe-/Imagefilm erkannt:** {', '.join(_ads)}. Das ist die Stimme der "
+                       f"Airline bzw. des Herstellers, keine Passagierstimme — für Wahrnehmungs-"
+                       f"fragen eher ausschließen oder getrennt auswerten.")
+        _todo = [n for n in _tr_files if not SS["file_meta"][n].get("transkript_ki")]
+        if st.button(f"{len(_todo) or len(_tr_files)} Transkript(e) mit KI thematisch zerlegen",
+                     key="tr_seg", type="primary" if _todo else "secondary"):
+            _cfg_tr, _log_tr = resolve_llm_cfg(), RunLog()
+            _targets = _todo or _tr_files
+            _bar = st.progress(0.0, text="Transkripte werden zerlegt …")
+
+            # Argumente im Hauptthread einsammeln: Worker-Threads greifen nicht auf session_state zu
+            _args = {n: (SS["files"][n]["transcript"], SS["file_meta"][n].get("thread_titel")
+                         or SS["extractions"].get(n, {}).get("thread_title", "")) for n in _targets}
+
+            def _seg_one(n):
+                tr_, ti_ = _args[n]
+                return n, segment_transcript_llm(tr_, study, ti_, _cfg_tr, _log_tr)
+
+            _done = 0
+            with ThreadPoolExecutor(max_workers=min(6, len(_targets))) as _ex:
+                for fut in as_completed([_ex.submit(_seg_one, n) for n in _targets]):
+                    n, res = fut.result()
+                    _done += 1
+                    _bar.progress(_done / len(_targets), text=f"{_done}/{len(_targets)} zerlegt")
+                    if not res:
+                        continue
+                    f, m = SS["files"][n], SS["file_meta"][n]
+                    tr = f["transcript"]
+                    recs = transcript_records(tr["lines"], tr.get("header") or {}, res["starts"],
+                                              res["labels"], url=m.get("url", ""))
+                    f["table_records"] = recs
+                    f["warn"] = [w for w in f["warn"] if not w.startswith(("Video-Transkript:", "KI-Zerlegung"))]
+                    f["warn"].insert(0, f"KI-Zerlegung: {len(recs)} thematische Abschnitte · Videoart: "
+                                        f"{res['art']}")
+                    m["transkript_ki"] = {k: v for k, v in res.items() if k in ("art", "gesponsert", "sprecher")}
+                    SS["extractions"][n] = table_extraction(recs, f["warn"], f.get("platform", "Video-Transkript"))
+            _bar.empty()
+            SS["corpus"], SS["results"] = None, None
+            if _log_tr.events:
+                st.error("Nicht alle Transkripte zerlegt (bleiben bei der Regel-Zerlegung): "
+                         + " | ".join(e["detail"][:160] for e in _log_tr.events[:3]))
+            else:
+                st.rerun()
 
 _mt = [n for n, ex in SS["extractions"].items() if ex.get("maschinell_uebersetzt")]
 if _mt:
