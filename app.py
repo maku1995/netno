@@ -1611,7 +1611,7 @@ REPORT_MIN_CHARS = 600        # kürzer = kein Bericht, nur Teaser
 _ARTICLE_SKIP = re.compile(r"(comment|respond|reply|related|share|social|newsletter|promo|"
                            r"advert|ad-|ads|sponsor|disclaimer|caption|author-box|subscribe|"
                            r"cookie|nav|breadcrumb|footer|sidebar|widget|tags)", re.I)
-_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote"}
+_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote", "TikTok"}
 
 
 def _cls_id(el) -> str:
@@ -1883,7 +1883,44 @@ def _sx_rednote(soup) -> List[dict]:
     return out
 
 
+def _sx_tiktok(soup) -> List[dict]:
+    """TikTok (Web, auch geöffnetes Video in der Suche): data-e2e='comment-level-1' = Kommentar,
+    'comment-level-2' = Antwort. Eingeklappte Antworten ('3 Antworten anzeigen') fehlen."""
+    out = []
+    vid_url = ""
+    for a in soup.select("a[href*='/video/'], [class*=CopyLinkText], p[class*=PCopyLinkText]"):
+        m = re.search(r"https?://(?:www\.)?tiktok\.com/@[^/\s]+/video/\d+", safe_str(a.get("href")) or _txt(a))
+        if m and soup.select_one("[data-e2e=comment-level-1]") is not None:
+            vid_url = m.group(0)
+            if "PCopyLinkText" in " ".join(a.get("class") or []) or a.name == "p":
+                break
+    last_top = ""
+    for p_ in soup.select("[data-e2e^=comment-level-]"):
+        lvl = safe_str(p_.get("data-e2e"))[-1:]
+        box = p_.find_parent(id=re.compile(r"^\d{6,}$")) or p_.parent
+        author = _txt(box.select_one(f"[data-e2e=comment-username-{lvl}]"))
+        text = _ttxt(p_)
+        if not text:
+            continue
+        date = _txt(box.select_one(f"[data-e2e=comment-time-{lvl}]"))
+        dm = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", date)
+        if dm:
+            date = f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+        likes = _likes_int(_txt(box.select_one("[data-e2e=comment-like-count]")))
+        is_reply = lvl != "1"
+        m = re.match(r"^@(\S.{0,40}?)\s", text) if is_reply else None
+        r = _rec(text, "", author, date, len(out), "antwort" if is_reply else "beitrag",
+                 (m.group(1) if m else last_top) if is_reply else "", likes)
+        if vid_url:
+            r["url"] = vid_url
+        out.append(r)
+        if not is_reply:
+            last_top = author
+    return out
+
+
 STRUCTURED_EXTRACTORS = [
+    ("TikTok", "[data-e2e=comment-level-1]", _sx_tiktok),
     ("Bilibili", "bili-comment-thread-renderer", _sx_bilibili),
     ("Douyin", "[data-e2e=comment-item]", _sx_douyin),
     ("RedNote", ".parent-comment .comment-item, #detail-desc", _sx_rednote),
@@ -1909,6 +1946,10 @@ def _declared_total(soup) -> Optional[int]:
             or re.search(r"(?:comments?|kommentare?)\s*\((\d[\d.,]*)\)", _txt(el), re.I)
         if m:
             return int(re.sub(r"[.,]", "", m.group(1)))
+    for el in soup.select("[class*=DivTabItem]"):           # TikTok: 'Kommentare (272)'
+        m = re.match(r"^(?:Kommentare|Comments|Commentaires|Comentarios)\s*\((\d[\d.,]*\s*[KkMm]?)\)$", _txt(el))
+        if m and _likes_int(m.group(1)):
+            return int(_likes_int(m.group(1)))
     for sel, rx in (("bili-comments-header-renderer #count", r"(\d[\d.,]*\s*万?)"),
                     (".comments-container .total", r"共\s*(\d[\d.,]*\s*万?)"),
                     ("[data-e2e=feed-comment-icon]", r"^(\d[\d.,]*\s*[万wW]?)$")):
@@ -2351,7 +2392,7 @@ def extract_comments(html_text: str, strategy: str = "auto",
     result["warnings"] = warns
     tried = {a[0] for a in attempts}
     result["angegebene_gesamtzahl"] = _declared_total(soup)
-    if result["angegebene_gesamtzahl"] is None and result.get("platform") in ("Bilibili", "Douyin", "RedNote"):
+    if result["angegebene_gesamtzahl"] is None and result.get("platform") in ("Bilibili", "Douyin", "RedNote", "TikTok"):
         result["angegebene_gesamtzahl"] = _declared_total(_soup(html_text))   # Kopfzeile entfernt
     # Maschinelle Übersetzung durch die Plattform (Reddit '?tl=de'): Wortlaut ist dann NICHT
     # der Originalton der Nutzer — für Netnographie ein Methodenproblem, also laut melden.
@@ -3498,6 +3539,12 @@ def estimate_year(datum_iso: str, datum_roh: str, abrufdatum: str) -> Tuple[str,
         mo, dd = int(md.group(1)), int(md.group(2))
         y = ref.year - 1 if (mo, dd) > (ref.month, ref.day) else ref.year
         return str(y), "ca."
+    ms = re.search(r"\b(\d+)\s*(y|mo|w|d|h|m)\s*ago\b|\bvor\s+(\d+)\s*(j|mon|w|t|std|min)\.?\b", r)
+    if ms:
+        n = int(ms.group(1) or ms.group(3))
+        u = ms.group(2) or ms.group(4)
+        days = n * ({"y": 365, "j": 365, "mo": 30, "mon": 30, "w": 7, "d": 1, "t": 1}.get(u, 0))
+        return str((ref - pd.Timedelta(days=days)).year), "ca."
     m = re.search(r"(?:vor\s+)?(\d+|einem|einer|a|an|one)\s+"
                   r"(jahr|jahren|year|years|monat|monaten|month|months|woche|wochen|week|weeks|"
                   r"tag|tagen|day|days|stunde|stunden|hour|hours|minute|minuten|minutes)", r)
