@@ -1611,7 +1611,7 @@ REPORT_MIN_CHARS = 600        # kürzer = kein Bericht, nur Teaser
 _ARTICLE_SKIP = re.compile(r"(comment|respond|reply|related|share|social|newsletter|promo|"
                            r"advert|ad-|ads|sponsor|disclaimer|caption|author-box|subscribe|"
                            r"cookie|nav|breadcrumb|footer|sidebar|widget|tags)", re.I)
-_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote", "TikTok"}
+_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote", "TikTok", "gutefrage"}
 
 
 def _cls_id(el) -> str:
@@ -1658,6 +1658,8 @@ def _article_blocks(container) -> List[Tuple[str, str]]:
 
 _CONCLUSION_RE = re.compile(r"^(conclusion|fazit|verdict|summary|bottom line|final thoughts|"
                             r"zusammenfassung|abschließend|résumé|conclusión|conclusione)\b", re.I)
+_TOC_RE = re.compile(r"^\s*(inhaltsverzeichnis|inhalt|table of contents|contents|índice|sommaire|"
+                     r"indice|inhoudsopgave)\s*$", re.I)
 _AD_PARA_RE = re.compile(r"(read our (full )?review|affiliate|sponsored|anzeige|werbung|"
                          r"sign-?up bonus|subscribe to our newsletter|newsletter abonnieren)", re.I)
 
@@ -1665,8 +1667,16 @@ _AD_PARA_RE = re.compile(r"(read our (full )?review|affiliate|sponsored|anzeige|
 def clean_report_blocks(blocks: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
     """Werbe-/Affiliate-Anhänge abschneiden: Nach dem Fazit-Abschnitt endet der Bericht an der
     nächsten Überschrift; einzelne Werbeabsätze fallen raus, leere Überschriften auch."""
-    out, in_concl = [], False
+    out, in_concl, in_toc = [], False, False
     for kind, t in blocks:
+        # Inhaltsverzeichnis: Überschrift + kurze Einträge (Wiederholung der Zwischenüberschriften)
+        if kind == "h" and _TOC_RE.match(t):
+            in_toc = True
+            continue
+        if in_toc:
+            if kind == "p" and len(t) <= 80 and not re.search(r"[.!?:]\s*$", t):
+                continue
+            in_toc = False
         if kind == "h":
             if in_concl:
                 break
@@ -1919,7 +1929,45 @@ def _sx_tiktok(soup) -> List[dict]:
     return out
 
 
+def _sx_gutefrage(soup) -> List[dict]:
+    """gutefrage.net: Frage (Titel, Text, Umfrage-Ergebnis) als Eröffnungsbeitrag, Antworten mit
+    Autor, Datum, 'Hilfreich'-Stimmen und der Umfrage-Wahl des Antwortenden. Werbe-Plates
+    (Plate--affiliate) sind keine Antworten."""
+    out = []
+    q = soup.select_one("article.Question, .Question")
+    if q is not None:
+        title = _txt(q.select_one(".Question-title, h1"))
+        body = _txt(q.select_one("[data-e2e-ref=content-body]"))
+        body = re.sub(r"\s*\.\.\.kompletten Beitrag anzeigen\s*$", "", body)
+        poll = [f"{safe_str(p_.get('data-choice-text')).strip()} {p_.get('data-choice-percentage')} %"
+                for p_ in q.select(".PollVote[data-choice-text]")]
+        text = norm_ws(" ".join(x for x in (title, body, ("[Umfrage-Ergebnis: " + " · ".join(poll) + "]")
+                                             if poll else "") if x))
+        if text:
+            dt = q.select_one("gf-relative-time[datetime], time[datetime]")
+            out.append(_rec(text, "", _txt(q.select_one(".ContentMeta-authorName--big, .ContentMeta-author")),
+                            safe_str(dt.get("datetime")) if dt is not None else "", 0, "eroeffnungsbeitrag"))
+    for a in soup.select("article[data-e2e-ref=answer], article.Plate--answer"):
+        if "Plate--affiliate" in (a.get("class") or []) or "Ad--stickyContent" in (a.get("class") or []):
+            continue
+        body = a.select_one("[data-e2e-ref=content-body] .ContentBody, .ContentBody")
+        text = _txt(body)
+        if not text:
+            continue
+        choice = _txt(a.select_one(".PollChoice-text"))
+        if choice:
+            text = f"[Umfrage-Wahl: {choice}] {text}"
+        dt = a.select_one("gf-relative-time[datetime], time[datetime]")
+        votes = [x for x in (_txt(e) for e in a.select(".AnswerVoting-text")) if x.isdigit()]
+        r = _rec(text, "", _txt(a.select_one(".ContentMeta-authorName--big, .ContentMeta-author")),
+                 safe_str(dt.get("datetime")) if dt is not None else "", len(out),
+                 "beitrag", "", votes[0] if votes else "")
+        out.append(r)
+    return out
+
+
 STRUCTURED_EXTRACTORS = [
+    ("gutefrage", "article[data-e2e-ref=answer], article.Question", _sx_gutefrage),
     ("TikTok", "[data-e2e=comment-level-1]", _sx_tiktok),
     ("Bilibili", "bili-comment-thread-renderer", _sx_bilibili),
     ("Douyin", "[data-e2e=comment-item]", _sx_douyin),
@@ -1950,6 +1998,9 @@ def _declared_total(soup) -> Optional[int]:
         m = re.match(r"^(?:Kommentare|Comments|Commentaires|Comentarios)\s*\((\d[\d.,]*\s*[KkMm]?)\)$", _txt(el))
         if m and _likes_int(m.group(1)):
             return int(_likes_int(m.group(1)))
+    el = soup.select_one(".Answers-count")                     # gutefrage: '3 Antworten'
+    if el is not None and re.match(r"^\d+", _txt(el)):
+        return int(re.match(r"^(\d+)", _txt(el)).group(1))
     for sel, rx in (("bili-comments-header-renderer #count", r"(\d[\d.,]*\s*万?)"),
                     (".comments-container .total", r"共\s*(\d[\d.,]*\s*万?)"),
                     ("[data-e2e=feed-comment-icon]", r"^(\d[\d.,]*\s*[万wW]?)$")):
@@ -2601,7 +2652,10 @@ SOURCE_ALIASES = {
     "instagram": "Instagram", "tiktok": "TikTok", "x": "X", "twitter": "X",
     "bilibili": "Bilibili", "douyin": "Douyin", "rednote": "RedNote", "xiaohongshu": "RedNote",
     "xhs": "RedNote", "wechat": "WeChat", "weixin": "WeChat", "weibo": "Weibo",
-    "naver": "Naver", "naver blog": "Naver",
+    "naver": "Naver", "naver blog": "Naver", "gutefrage": "gutefrage.net",
+    "gutefragenet": "gutefrage.net", "travel dealz": "Travel-Dealz", "traveldealz": "Travel-Dealz",
+    "travel-dealz": "Travel-Dealz", "frankfurtflyer": "Frankfurtflyer", "vielfliegertreff": "Vielfliegertreff",
+    "mydealz": "mydealz", "insideflyer": "InsideFlyer", "aerotelegraph": "aeroTELEGRAPH",
 }
 
 
@@ -2663,10 +2717,18 @@ def parse_filename_meta(filename: str) -> dict:
         return out
     nr = parts.pop() if parts[-1].isdigit() and len(parts) >= 3 else ""
     titel = ""
-    # 'US_YouTube_boeing787_Hows_it_going_everyone_Tod': nach bekannter Quelle folgt der Bezug,
-    # der Rest ist ein (abgeschnittener) Videotitel — sonst würde 'Tod' zum Bezug
-    if len(parts) >= 5 and not nr and (parts[1].lower() in SOURCE_ALIASES or
-                                       re.sub(r"[^a-z0-9]", "", parts[1].lower()) in SOURCE_ALIASES):
+
+    def _known_src(x: str) -> bool:
+        return x.lower() in SOURCE_ALIASES or re.sub(r"[^a-z0-9]", "", x.lower()) in SOURCE_ALIASES
+
+    # Quellen aus mehreren Wörtern zusammenziehen: 'DE_travel_dealz_Airbus_…' -> 'travel dealz'
+    for k in (6, 5, 4, 3, 2):
+        if len(parts) > k and _known_src(" ".join(parts[1:1 + k])):
+            parts = [parts[0], " ".join(parts[1:1 + k])] + parts[1 + k:]
+            break
+    # Nach bekannter Quelle folgt der Bezug; der Rest ist Titel/Zusatz
+    # ('US_YouTube_boeing787_Hows_it_going_everyone_Tod', 'DE_travel_dealz_Airbus_A350_01')
+    if len(parts) >= 4 and _known_src(parts[1]):
         titel = " ".join(parts[3:])
         parts = parts[:3]
     if len(parts) >= 3:
