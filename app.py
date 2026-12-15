@@ -1643,7 +1643,7 @@ REPORT_MIN_CHARS = 600        # kürzer = kein Bericht, nur Teaser
 _ARTICLE_SKIP = re.compile(r"(comment|respond|reply|related|share|social|newsletter|promo|"
                            r"advert|ad-|ads|sponsor|disclaimer|caption|author-box|subscribe|"
                            r"cookie|nav|breadcrumb|footer|sidebar|widget|tags)", re.I)
-_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote", "TikTok", "gutefrage", "Naver Blog"}
+_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote", "TikTok", "gutefrage", "Naver Blog", "Naver Cafe", "Kuaishou", "FlyTeam"}
 
 
 def _cls_id(el) -> str:
@@ -1998,6 +1998,101 @@ def _sx_gutefrage(soup) -> List[dict]:
     return out
 
 
+def _sx_kuaishou(soup) -> List[dict]:
+    """Kuaishou (快手) Web: .comment-list-item mit Autor, relativer Zeit ('2月前') und Likes.
+    Antworten sind in der Web-Ansicht eingeklappt ('查看更多回复') und fehlen."""
+    out = []
+    for ci in soup.select(".comment-list-item"):
+        text = _ttxt(ci.select_one(".comment-item-content"))
+        if not text:                                   # nur Sticker/Bild
+            continue
+        likes = ci.select_one(".likeop, .comment-item-operation-op")
+        out.append(_rec(text, "", _ttxt(ci.select_one(".author-name")),
+                        _ttxt(ci.select_one(".comment-item-time")), len(out), "beitrag", "",
+                        _likes_int(_ttxt(likes))))
+    if out and soup.find(string=re.compile("查看更多回复")):
+        out[0]["_warn"] = ["Kuaishou: Antworten auf Kommentare sind eingeklappt ('查看更多回复') "
+                           "und nicht in der Datei — nur Hauptkommentare gelesen"]
+    return out
+
+
+def _sx_flyteam(soup) -> List[dict]:
+    """FlyTeam (フライチーム) 搭乗レビュー: eine Bewertung eines Mitglieds = ein Beitrag.
+    Flugdaten und Sterne als Kopfzeile, danach 総評 und die Kommentare je Kategorie."""
+    facts = {}
+    for dl in soup.select(".review__summary, .review__meta"):
+        for dt in dl.find_all("dt"):
+            dd = dt.find_next_sibling("dd")
+            if dd is not None:
+                facts[norm_ws(_txt(dt)).replace("口コミ", "").strip()] = norm_ws(_txt(dd))
+    total = _txt(soup.select_one(".review__rating.is-total .review__rating-count"))
+    head = " · ".join(x for x in [facts.get("便名", ""), facts.get("搭乗日", ""),
+                                   re.sub(r"\s*→\s*", " → ", facts.get("路線", "")),
+                                   facts.get("機材", ""),
+                                   f"総評 {total}/5" if total else ""] if x)
+    parts = []
+    for ri in soup.select(".review__inner"):
+        h = ri.find_previous_sibling("h3")
+        label = norm_ws(_txt(h)) if h is not None else ""
+        body = _ttxt(ri)
+        caps = []
+        sib = ri.find_next_sibling()
+        if sib is not None and "photo-list-sm" in (sib.get("class") or []):
+            caps = [norm_ws(_txt(c)) for c in sib.select(".photo-list-sm__comment") if _txt(c)]
+        if body:
+            txt = body + ("".join(f" [Foto: {c}]" for c in caps))
+            parts.append(txt if label == "総評" or not label else f"## {label}\n{txt}")
+    if not parts:
+        return []
+    title = norm_ws(_txt(soup.select_one(".review__headline")).replace("搭乗レビュー", "", 1))
+    text = (f"[Bewertung: {head}]\n" if head else "") + (f"{title}\n" if title else "") + "\n".join(parts)
+    r = _rec(text, "", re.sub(r"さん$", "", facts.get("投稿者", "")), facts.get("投稿日", ""),
+             0, "eroeffnungsbeitrag")
+    return [r]
+
+
+_CAFE_NOTICE_RE = re.compile(r"^\s*잠깐!*\s*위에\s*질문글.*?지켜주세요\s*", re.S)
+
+
+def _sx_naver_cafe(soup) -> List[dict]:
+    """Naver Cafe: Artikel (SmartEditor) als Eröffnungsbeitrag, .comment_list > li als
+    Kommentare; li.reply = Antwort auf den letzten Hauptkommentar. '작성자' = Fragesteller."""
+    if soup.select_one(".comment_list, .CafeCommentSort, .ArticleCommentCleanBot, "
+                       ".gnb_title_area") is None:
+        return []
+    out = []
+    body = [r["text"] for r in _sx_naver_blog(soup)]
+    if body:
+        text = _CAFE_NOTICE_RE.sub("", "\n".join(body)).strip()
+        title = norm_ws(_txt(soup.select_one(".title_area .tit, .post_title .tit")))
+        if title:
+            text = f"{title}\n{text}"
+        date = re.sub(r"^작성일\s*", "", _txt(soup.select_one(".user_wrap .date, .article_info .date")))
+        op = next((t for t in (_txt(soup.select_one(sel)) for sel in
+                               (".end_user_nick .ellip", ".user_wrap .nick .ellip", ".end_user_nick"))
+                   if t), "")
+        out.append(_rec(text, "", op, date, 0, "eroeffnungsbeitrag"))
+    last_top = ""
+    for li in soup.select(".comment_list > li"):
+        ci = li.select_one(".comment_item")
+        if ci is None:
+            continue
+        text = _ttxt(ci.select_one(".comment_content .txt") or ci.select_one(".comment_content"))
+        if not text:
+            continue
+        author = _txt(ci.select_one(".nick_name .ellip, .nick_name"))
+        is_reply = "reply" in (li.get("class") or [])
+        lk = ci.select_one(".u_likeit_list_btn")
+        nums = re.findall(r"\d[\d,]*", _txt(lk)) if lk is not None else []
+        r = _rec(text, "", author, _txt(ci.select_one(".comment_footer .date")), len(out),
+                 "antwort" if is_reply else "beitrag", last_top if is_reply else "",
+                 _likes_int(nums[-1]) if nums else "")
+        out.append(r)
+        if not is_reply:
+            last_top = author
+    return out
+
+
 _NAVER_SPONSOR_RE = re.compile(r"원고료|협찬|체험단|제공\s*받|광고\s*포함|유료\s*광고|소정의|지원\s*받아|"
                                r"파트너스\s*활동|수수료를\s*제공", re.I)
 _ZW_RE = re.compile(r"[​‌‍﻿]+")
@@ -2082,7 +2177,10 @@ def _sx_naver_blog(soup) -> List[dict]:
 
 STRUCTURED_EXTRACTORS = [
     ("gutefrage", "article[data-e2e-ref=answer], article.Question", _sx_gutefrage),
+    ("Naver Cafe", ".se-main-container, .comment_list .comment_item", _sx_naver_cafe),
     ("Naver Blog", ".se-main-container, #postViewArea", _sx_naver_blog),
+    ("Kuaishou", ".comment-list-item .comment-item-content", _sx_kuaishou),
+    ("FlyTeam", ".review__detail .review__summary", _sx_flyteam),
     ("TikTok", "[data-e2e=comment-level-1]", _sx_tiktok),
     ("Bilibili", "bili-comment-thread-renderer", _sx_bilibili),
     ("Douyin", "[data-e2e=comment-item]", _sx_douyin),
@@ -2113,6 +2211,10 @@ def _declared_total(soup) -> Optional[int]:
         m = re.match(r"^(?:Kommentare|Comments|Commentaires|Comentarios)\s*\((\d[\d.,]*\s*[KkMm]?)\)$", _txt(el))
         if m and _likes_int(m.group(1)):
             return int(_likes_int(m.group(1)))
+    el = soup.select_one('li[data-nlog-params*="comment_count"]')   # Naver Cafe
+    m = re.search(r'"comment_count"\s*:\s*(\d+)', safe_str(el.get("data-nlog-params"))) if el is not None else None
+    if m:
+        return int(m.group(1))
     el = soup.select_one("#commentCount")                      # Naver Blog: '댓글 16'
     if el is not None and re.fullmatch(r"\d[\d,]*", _txt(el)):
         return int(_txt(el).replace(",", ""))
@@ -2424,6 +2526,10 @@ UNLOADED_PAGE_RULES = [
     ("RedNote", r"<title>[^<]*小红书[^<]*</title>", r"class=\"?(?:parent-comment|comment-item)|id=\"?detail-desc",
      "Xiaohongshu/RedNote-Seite ohne Notiz und Kommentare. Notiz in der Detailansicht öffnen, "
      "Kommentare herunterscrollen, dann speichern."),
+    ("Kuaishou", r"<title>[^<]*-\s*快手\s*</title>", r"comment-list-item",
+     "Kuaishou-Video ohne Kommentare in der Datei (die Seite meldet '还没有评论' bzw. keine "
+     "weiteren Kommentare). Prüfen, ob das richtige Video gespeichert wurde, sonst "
+     "Kommentarbereich öffnen und scrollen, dann speichern."),
     ("WeChat Kanäle", r"<title>\s*视频号\s*</title>",
      r"comment-item|class=\"?comment",
      "WeChat Kanäle (视频号): Die Web-Ansicht zeigt nur Videotitel und Zähler, keine Kommentare. "
@@ -2591,7 +2697,7 @@ def extract_comments(html_text: str, strategy: str = "auto",
         result["warnings"].append("0 Kommentare extrahiert — Datei prüfen oder Selektor setzen")
     else:
         lens = [len(c["text"]) for c in comments]
-        if len(comments) == 1:
+        if len(comments) == 1 and result.get("platform") not in ("FlyTeam",):
             result["warnings"].append("Nur 1 Block erkannt — evtl. wurde die ganze Seite "
                                       "als ein Kommentar gelesen")
         if max(lens) > 6000:
@@ -2648,9 +2754,10 @@ def parse_date_loose(raw: str) -> str:
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", r)
     if m:
         return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-    # CJK: '2026年9月5日', Korea: '2025. 3. 5.'
+    # CJK: '2026年9月5日', Korea: '2025. 3. 5.', Japan: '2025/06/22'
     m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]", r) or \
         re.search(r"\b(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?", r) or \
+        re.search(r"\b(\d{4})/(\d{1,2})/(\d{1,2})\b", r) or \
         re.search(r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일", r)
     if m:
         try:
@@ -2762,7 +2869,8 @@ MULTIWORD_MARKETS = {"south korea", "north korea", "hong kong", "new zealand", "
                      "costa rica", "sri lanka", "united arab emirates", "czech republic"}
 SOURCE_ALIASES = {
     "youtube": "YouTube", "yt": "YouTube", "reddit": "Reddit", "flyertalk": "FlyerTalk",
-    "flyertalk forums": "FlyerTalk", "airlinersnet": "Airliners.net", "airliners": "Airliners.net",
+    "flyertalk forums": "FlyerTalk", "airlinersnet": "Airliners.net", "airliners": "Airliners.net", "airliner": "Airliners.net", "kuaishou": "Kuaishou", "快手": "Kuaishou",
+    "flyteam": "FlyTeam", "fly team": "FlyTeam",
     "airliners net": "Airliners.net", "headofpoints": "Head for Points",
     "headforpoints": "Head for Points", "head for points": "Head for Points",
     "flightradar24": "Flightradar24", "fr24": "Flightradar24",
@@ -2780,6 +2888,8 @@ SOURCE_ALIASES = {
 
 def canonical_market(m: str) -> str:
     m = safe_str(m)
+    if m.isupper() and len(m) > 3 and m.lower() not in MARKET_ALIASES:   # 'SINGAPORE' -> 'Singapore'
+        m = m.title()
     return MARKET_ALIASES.get(m.lower(), m[:1].upper() + m[1:] if m else m)
 
 
