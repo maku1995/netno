@@ -248,6 +248,9 @@ def is_mhtml(raw: bytes) -> bool:
                  or b"content-transfer-encoding:" in head))
 
 
+_MAIN_FRAME_RE = re.compile(r'<iframe\b[^>]*\b(?:id|name)=["\']mainFrame["\'][^>]*>|<frame\b[^>]*>', re.I)
+
+
 def unpack_mhtml(raw: bytes) -> Tuple[str, dict, List[str]]:
     """MHTML -> (haupt_html, meta, warnungen).
 
@@ -274,6 +277,7 @@ def unpack_mhtml(raw: bytes) -> Tuple[str, dict, List[str]]:
         meta["abrufdatum_roh"] = dt
 
     exact, largest, n_html = None, None, 0
+    by_cid: Dict[str, str] = {}
     for part in msg.walk():
         if part.get_content_type() != "text/html":
             continue
@@ -294,12 +298,30 @@ def unpack_mhtml(raw: bytes) -> Tuple[str, dict, List[str]]:
         if txt is None:
             txt = payload.decode("utf-8", "replace")
         cl = safe_str(part.get("Content-Location"))
+        cid = safe_str(part.get("Content-ID")).strip("<>")
+        if cid:
+            by_cid[cid] = txt
         if loc and cl == loc and exact is None:
             exact = txt
         if largest is None or len(txt) > len(largest):
             largest = txt
 
     html_text = exact if exact else (largest or "")
+    # Rahmenseiten (Naver Blog u. a.): der Inhalt steckt in <iframe id="mainFrame"> bzw. einem
+    # <frameset>; Chrome speichert ihn als eigenen Teil mit Content-ID ("cid:frame-…").
+    if html_text:
+        for tag in _MAIN_FRAME_RE.findall(html_text[:400000]):
+            src = re.search(r'\bsrc=["\']cid:([^"\']+)', tag)
+            inner = by_cid.get(src.group(1)) if src else None
+            if inner and len(inner) > 2000:
+                html_text, exact = inner, inner
+                warn.append("MHTML: Inhalt aus dem Hauptrahmen (iframe) gelesen")
+                # Naver kürzt den Fenstertitel ('… CX27.. : 네이버블로그'): og:title ist vollständig
+                ogt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)',
+                                inner[:200000])
+                if ogt and re.search(r"\.\.\s*:|…", meta.get("thread_titel", "")):
+                    meta["thread_titel"] = norm_ws(html_module.unescape(ogt.group(1)))[:250]
+                break
     if not html_text:
         return "", meta, warn + ["MHTML enthaelt keinen lesbaren HTML-Teil"]
     meta["thread_titel"] = _clean_title(meta.get("thread_titel", ""), html_text)
@@ -1621,7 +1643,7 @@ REPORT_MIN_CHARS = 600        # kürzer = kein Bericht, nur Teaser
 _ARTICLE_SKIP = re.compile(r"(comment|respond|reply|related|share|social|newsletter|promo|"
                            r"advert|ad-|ads|sponsor|disclaimer|caption|author-box|subscribe|"
                            r"cookie|nav|breadcrumb|footer|sidebar|widget|tags)", re.I)
-_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote", "TikTok", "gutefrage"}
+_FORUM_READERS = {"Reddit", "phpBB", "vBulletin", "wpForo", "YouTube", "Bilibili", "Douyin", "RedNote", "TikTok", "gutefrage", "Naver Blog"}
 
 
 def _cls_id(el) -> str:
@@ -1976,8 +1998,91 @@ def _sx_gutefrage(soup) -> List[dict]:
     return out
 
 
+_NAVER_SPONSOR_RE = re.compile(r"원고료|협찬|체험단|제공\s*받|광고\s*포함|유료\s*광고|소정의|지원\s*받아|"
+                               r"파트너스\s*활동|수수료를\s*제공", re.I)
+_ZW_RE = re.compile(r"[​‌‍﻿]+")
+
+
+def _sx_naver_blog(soup) -> List[dict]:
+    """Naver Blog (SmartEditor ONE): der Beitrag ist ein Creator-Bericht. Text-, Zwischentitel-,
+    Zitat- und Tabellen-Bausteine werden zu Abschnitten; Link-Karten, Sticker, Karten und Bilder
+    (außer Bildunterschriften) fallen weg. Kommentare lädt Naver erst nach Klick — sie fehlen in
+    gespeicherten Seiten fast immer (Gesamtzahl über #commentCount)."""
+    cont = soup.select_one(".se-main-container") or soup.select_one("#postViewArea")
+    if cont is None:
+        return []
+    blocks: List[Tuple[str, str]] = []
+    comps = cont.select(".se-component")
+    if not comps:                                        # alter Editor: reine Absätze
+        for p in cont.find_all(["p", "div"], recursive=True):
+            if p.find(["p", "div"]):
+                continue
+            t = norm_ws(_ZW_RE.sub(" ", _txt(p)))
+            if t:
+                blocks.append(("p", t))
+    for co in comps:
+        cls = set(co.get("class") or [])
+        if cls & {"se-oglink", "se-sticker", "se-horizontalLine", "se-placesMap", "se-map",
+                  "se-video", "se-oembed", "se-schedule", "se-file"}:
+            continue
+        if cls & {"se-sectionTitle", "se-quotation"}:
+            t = norm_ws(_ZW_RE.sub(" ", _txt(co)))
+            if t:
+                blocks.append(("h", t))
+        elif "se-table" in cls:
+            rows = [" | ".join(norm_ws(_ZW_RE.sub(" ", _txt(td))) for td in tr.find_all(["td", "th"]))
+                    for tr in co.find_all("tr")]
+            t = " / ".join(r for r in rows if r.strip(" |"))
+            if t:
+                blocks.append(("p", t))
+        elif cls & {"se-image", "se-imageGroup", "se-imageStrip"}:
+            for cap in co.select(".se-caption"):
+                t = norm_ws(_ZW_RE.sub(" ", _txt(cap)))
+                if t:
+                    blocks.append(("p", f"[Bildunterschrift] {t}"))
+        else:
+            # Naver-Blogger brechen fast jede Zeile um: Zeilen bis zur nächsten Leerzeile
+            # bilden einen Absatz
+            cur: List[str] = []
+            for para in co.select(".se-text-paragraph") or [co]:
+                t = norm_ws(_ZW_RE.sub(" ", _txt(para)))
+                if t:
+                    cur.append(t)
+                elif cur:
+                    blocks.append(("p", " ".join(cur)))
+                    cur = []
+            if cur:
+                blocks.append(("p", " ".join(cur)))
+    blocks = [b for i, b in enumerate(blocks)
+              if b[0] == "p" or (i + 1 < len(blocks) and blocks[i + 1][0] == "p")]
+    chunks = chunk_report(blocks)
+    if not chunks:
+        return []
+    author = _txt(soup.select_one(".blog_author .nick, .nick")) or "Blogger:in"
+    date = next((d for d in (_txt(soup.select_one(sel)) for sel in
+                             (".se_publishDate", ".blog_date", ".se-date", ".date")) if d), "")
+    full = _txt(cont)
+    notes = []
+    if _NAVER_SPONSOR_RE.search(full):
+        notes.append("Naver Blog: Hinweis auf Sponsoring/Werbung im Beitrag "
+                     f"('{_NAVER_SPONSOR_RE.search(full).group(0)}') — Erfahrungsbericht ggf. bezahlt")
+    if re.search(r"AI\s*활용", full):
+        notes.append("Naver Blog: Beitrag enthält als 'AI 활용' gekennzeichnete (KI-erzeugte/"
+                     "-veränderte) Bilder oder Inhalte")
+    n = len(chunks)
+    out = []
+    for i, c in enumerate(chunks):
+        r = _rec(c, "", author, date, i, "bericht")
+        r["teil"] = f"{i + 1}/{n}"
+        out.append(r)
+    if notes:
+        out[0]["_warn"] = notes
+    return out
+
+
 STRUCTURED_EXTRACTORS = [
     ("gutefrage", "article[data-e2e-ref=answer], article.Question", _sx_gutefrage),
+    ("Naver Blog", ".se-main-container, #postViewArea", _sx_naver_blog),
     ("TikTok", "[data-e2e=comment-level-1]", _sx_tiktok),
     ("Bilibili", "bili-comment-thread-renderer", _sx_bilibili),
     ("Douyin", "[data-e2e=comment-item]", _sx_douyin),
@@ -2008,6 +2113,9 @@ def _declared_total(soup) -> Optional[int]:
         m = re.match(r"^(?:Kommentare|Comments|Commentaires|Comentarios)\s*\((\d[\d.,]*\s*[KkMm]?)\)$", _txt(el))
         if m and _likes_int(m.group(1)):
             return int(_likes_int(m.group(1)))
+    el = soup.select_one("#commentCount")                      # Naver Blog: '댓글 16'
+    if el is not None and re.fullmatch(r"\d[\d,]*", _txt(el)):
+        return int(_txt(el).replace(",", ""))
     el = soup.select_one(".Answers-count")                     # gutefrage: '3 Antworten'
     if el is not None and re.match(r"^\d+", _txt(el)):
         return int(re.match(r"^(\d+)", _txt(el)).group(1))
@@ -2041,11 +2149,12 @@ def _extract_structured(soup) -> Tuple[List[dict], float, List[str], str]:
         except Exception as e:
             return [], 0.0, [f"Exakter Leser '{name}' fehlgeschlagen: {e}"], name
         if recs:
+            notes = [x for r in recs for x in (r.pop("_warn", None) or [])]
             n_auth = sum(1 for r in recs if r["author"])
             conf = 0.97 if n_auth >= 0.8 * len(recs) else 0.9
             n_rep = sum(1 for r in recs if r.get("role") == "antwort")
             return recs, conf, [f"Exakter Leser: {name} ({len(recs)} Beiträge, davon "
-                                f"{n_rep} Antworten, {n_auth} mit Autor)"], name
+                                f"{n_rep} Antworten, {n_auth} mit Autor)"] + notes, name
     return [], 0.0, [], ""
 
 
@@ -2662,7 +2771,7 @@ SOURCE_ALIASES = {
     "instagram": "Instagram", "tiktok": "TikTok", "x": "X", "twitter": "X",
     "bilibili": "Bilibili", "douyin": "Douyin", "rednote": "RedNote", "xiaohongshu": "RedNote",
     "xhs": "RedNote", "wechat": "WeChat", "weixin": "WeChat", "weibo": "Weibo",
-    "naver": "Naver", "naver blog": "Naver", "gutefrage": "gutefrage.net",
+    "naver": "Naver", "naver blog": "Naver Blog", "naverblog": "Naver Blog", "naver cafe": "Naver Cafe", "gutefrage": "gutefrage.net",
     "gutefragenet": "gutefrage.net", "travel dealz": "Travel-Dealz", "traveldealz": "Travel-Dealz",
     "travel-dealz": "Travel-Dealz", "frankfurtflyer": "Frankfurtflyer", "vielfliegertreff": "Vielfliegertreff",
     "mydealz": "mydealz", "insideflyer": "InsideFlyer", "aerotelegraph": "aeroTELEGRAPH",
