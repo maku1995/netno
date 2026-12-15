@@ -5633,6 +5633,115 @@ def presort_overview(corpus: pd.DataFrame, presort: pd.DataFrame, study: dict) -
     return pd.DataFrame(rows)
 
 
+TL_GRAN = {"Monat": "M", "Quartal": "Q", "Jahr": "Y"}
+TL_MIN_HITS = 5          # unter 5 Beiträgen ist ein 'Sprung' Zufall
+TL_MIN_FACTOR = 2.0      # Anteil mindestens doppelt so hoch wie vorher
+TL_MIN_Z = 2.0           # und statistisch auffällig (Binomial-Näherung)
+TL_THIN_BASE = 20        # Zeitraum mit weniger relevanten Beiträgen = dünne Basis
+
+
+def _tl_label(per: pd.Period, gran: str) -> str:
+    return (f"{per.year}-{per.month:02d}" if gran == "M" else
+            f"{per.year}-Q{per.quarter}" if gran == "Q" else str(per.year))
+
+
+def topic_timeline(corpus: pd.DataFrame, presort: pd.DataFrame, study: dict,
+                   granularity: str = "Auto", markets: Optional[List[str]] = None,
+                   bezug: Optional[List[str]] = None) -> dict:
+    """Zeitverlauf der Oberthemen und plötzliche Anstiege.
+
+    Gezählt wird der ANTEIL eines Themas an allen relevanten Beiträgen des Zeitraums, nicht
+    die Rohzahl — sonst misst man nur, wie viele Threads aus diesem Monat gespeichert wurden.
+    Nur Beiträge mit exaktem Datum; 'vor 3 Jahren' (nur Jahr ungefähr) und 'frühestens'
+    fallen heraus und werden ausgewiesen. Ein Bericht/Transkript zählt je Thema einmal, nicht
+    je Abschnitt. Ein Sprung wird mit dem Anteil in ALLEN FRÜHEREN Zeiträumen verglichen und
+    nur gemeldet, wenn er groß (Faktor), häufig genug (n) und statistisch auffällig (z) ist —
+    plus Hinweis, ob ihn mehrere Threads tragen oder nur einer."""
+    themes = [t["thema"] for t in study.get("themen", [])]
+    ok = corpus[corpus["qualitaet"] == "ok"].merge(presort, on="kommentar_id")
+    ok = ok[ok["relevant"]]
+    if markets:
+        ok = ok[ok["markt"].isin(markets)]
+    if bezug:
+        ok = ok[ok["bezug_kommentar"].isin(bezug)]
+    n_rel = len(ok)
+    gen = ok.get("jahr_genauigkeit", pd.Series("", index=ok.index)).fillna("")
+    dt = pd.to_datetime(ok["datum"].fillna("").astype(str).str[:10], errors="coerce", format="%Y-%m-%d")
+    dated = ok[dt.notna() & (gen == "exakt")].copy()
+    dated["_dt"] = dt[dated.index]
+    basis = {"relevant": n_rel, "mit_datum": len(dated),
+             "nur_ungefaehr": int(((gen == "ca.") | (gen == "frühestens")).sum()),
+             "ohne_datum": int((gen == "").sum())}
+    out = {"basis": basis, "gran": "", "perioden": [], "anteile": pd.DataFrame(),
+           "treffer": pd.DataFrame(), "volumen": pd.DataFrame(), "spruenge": pd.DataFrame()}
+    if dated.empty:
+        return out
+    span = (dated["_dt"].max() - dated["_dt"].min()).days
+    gran = TL_GRAN.get(granularity) or ("M" if span <= 730 else "Q" if span <= 2920 else "Y")
+    dated["_per"] = dated["_dt"].dt.to_period(gran)
+    # Bericht/Transkript: ein Text = eine Stimme, nicht je Abschnitt
+    is_rep = dated.get("beitragsart", pd.Series("", index=dated.index)).eq("bericht")
+    ex = dated.explode("themen")
+    ex["themen"] = ex["themen"].fillna("Ohne Thema")
+    ex = pd.concat([ex[~ex["beitragsart"].eq("bericht")] if "beitragsart" in ex.columns else ex,
+                    ex[ex["beitragsart"].eq("bericht")].drop_duplicates(["datei", "themen"])
+                    if "beitragsart" in ex.columns else ex.iloc[0:0]])
+    units = pd.concat([dated[~is_rep], dated[is_rep].drop_duplicates("datei")])
+    pers = pd.period_range(dated["_per"].min(), dated["_per"].max(), freq=gran)
+    labels = [_tl_label(p, gran) for p in pers]
+    vol = units.groupby("_per").agg(n=("kommentar_id", "size"), threads=("datei", "nunique"),
+                                    maerkte=("markt", "nunique")).reindex(pers, fill_value=0)
+    hits = ex.groupby(["themen", "_per"]).size().unstack(fill_value=0).reindex(
+        index=themes + ["Ohne Thema"], columns=pers, fill_value=0)
+    share = hits.astype(float).div(vol["n"].astype(float).replace(0.0, float("nan")), axis=1) * 100
+    out.update(gran={"M": "Monat", "Q": "Quartal", "Y": "Jahr"}[gran], perioden=labels)
+    out["treffer"] = hits.set_axis(labels, axis=1)
+    out["anteile"] = share.set_axis(labels, axis=1).round(1)
+    out["volumen"] = pd.DataFrame({"Zeitraum": labels, "Relevante Beiträge": vol["n"].values,
+                                   "Threads": vol["threads"].values, "Märkte": vol["maerkte"].values})
+    rows = []
+    for t in themes:
+        for i, per in enumerate(pers):
+            k, N = int(hits.at[t, per]), int(vol.at[per, "n"])
+            if i == 0 or k < TL_MIN_HITS or N == 0:
+                continue
+            K0, N0 = int(hits.loc[t, pers[:i]].sum()), int(vol.loc[pers[:i], "n"].sum())
+            if N0 < TL_THIN_BASE:
+                continue                       # zu wenig Vorgeschichte für einen Vergleich
+            p0, p1 = K0 / N0, k / N
+            exp = N * p0
+            z = (k - exp) / math.sqrt(exp * (1 - p0)) if 0 < p0 < 1 else (99.0 if k else 0.0)
+            factor = p1 / p0 if p0 else float("inf")
+            if factor < TL_MIN_FACTOR or z < TL_MIN_Z:
+                continue
+            g = ex[(ex["themen"] == t) & (ex["_per"] == per)]
+            by_thread = g["datei"].value_counts()
+            top_share = by_thread.iloc[0] / len(g)
+            top_title = safe_str(g.loc[g["datei"] == by_thread.index[0], "thread_titel"].iloc[0]) \
+                or by_thread.index[0]
+            n_mk = g["markt"].nunique()
+            if len(by_thread) == 1 or top_share >= 0.7:
+                note = f"Einzelereignis: {top_share:.0%} aus einem Thread („{top_title[:80]}“)"
+            elif n_mk >= 2:
+                note = f"Breiter Anstieg: {len(by_thread)} Threads, {n_mk} Märkte"
+            else:
+                note = f"{len(by_thread)} Threads, aber nur ein Markt ({g['markt'].iloc[0] or '?'})"
+            if N < TL_THIN_BASE:
+                note += " · dünne Basis"
+            lk = pd.to_numeric(g.get("likes", pd.Series(dtype=float)), errors="coerce").fillna(0)
+            beleg = safe_str(g.loc[lk.idxmax(), "text"] if len(lk) else g["text"].iloc[0])
+            rows.append({"Thema": t, "Zeitraum": labels[i], "Anteil": round(p1 * 100, 1),
+                         "Anteil vorher": round(p0 * 100, 1),
+                         "Faktor": round(factor, 1) if factor != float("inf") else "neu",
+                         "Beiträge": k, "Basis": N, "Threads": len(by_thread), "Märkte": n_mk,
+                         "z": round(z, 1), "Einschätzung": note, "Beleg": beleg[:300]})
+    if rows:
+        sp = pd.DataFrame(rows)
+        sp["_breit"] = sp["Einschätzung"].str.startswith("Breiter")
+        out["spruenge"] = sp.sort_values(["_breit", "z"], ascending=False).drop(columns="_breit")
+    return out
+
+
 # ============================================================
 # EXPORTE
 # ============================================================
@@ -8023,6 +8132,75 @@ if _presort is not None:
     if _plog is not None and _plog.events:
         with st.expander(f"Fail-Loud-Log Vorsortierung ({len(_plog.events)})"):
             st.dataframe(_plog.to_df(), width="stretch", hide_index=True)
+
+# ── Zeitverlauf ─────────────────────────────────────────────────────────────
+if _presort is not None:
+    sub_step("Zeitverlauf der Themen",
+             "Welche Oberthemen werden plötzlich größer? Gezählt wird der Anteil je Zeitraum, "
+             "nicht die Rohzahl — sonst misst man nur, wie viel aus einem Monat gespeichert wurde.")
+    _tps = SS.get("presort_study") or study
+    tl1, tl2, tl3 = st.columns([1, 1.5, 1.5])
+    _tl_gran = tl1.selectbox("Zeiteinheit", ["Auto", "Monat", "Quartal", "Jahr"], key="tl_gran")
+    _tl_mk = tl2.multiselect("Nur Märkte", sorted(m for m in corpus["markt"].dropna().unique() if m),
+                             key="tl_mk", help="Leer = alle")
+    _tl_bz = tl3.multiselect(f"Nur {_tps['bezug_name']}", bezug_values(_tps) + [UNKLAR], key="tl_bz",
+                             help="Bezug je Kommentar aus der Vorsortierung. Leer = alle")
+    _tl = topic_timeline(corpus, _presort, _tps, _tl_gran, _tl_mk, _tl_bz)
+    _b = _tl["basis"]
+    st.caption(f"Basis: {_b['mit_datum']} von {_b['relevant']} relevanten Beiträgen mit exaktem "
+               f"Datum. Nicht im Zeitverlauf: {_b['nur_ungefaehr']} nur ungefähr datiert "
+               f"('vor 2 Jahren', 'frühestens'), {_b['ohne_datum']} ohne Datum. Berichte und "
+               f"Video-Transkripte zählen je Thema einmal, nicht je Abschnitt.")
+    if _b["relevant"] and _b["mit_datum"] < 0.5 * _b["relevant"]:
+        st.warning("Weniger als die Hälfte der relevanten Beiträge ist exakt datiert — der "
+                   "Zeitverlauf zeigt nur einen Ausschnitt. Plattformen ohne Datum (z. B. Exporte "
+                   "ohne Zeitspalte) fehlen ganz.")
+    if not _b["mit_datum"]:
+        st.info("Keine exakt datierten relevanten Beiträge — kein Zeitverlauf möglich.")
+    else:
+        st.markdown(f"**Auffällige Anstiege** (je {_tl['gran']}, verglichen mit allen früheren "
+                    f"Zeiträumen)")
+        if _tl["spruenge"].empty:
+            st.success("Kein Thema springt auffällig nach oben. Kriterien: Anteil mindestens "
+                       f"{TL_MIN_FACTOR:g}× so hoch wie vorher, mindestens {TL_MIN_HITS} Beiträge, "
+                       f"statistisch auffällig (z ≥ {TL_MIN_Z:g}).")
+        else:
+            st.dataframe(_tl["spruenge"], width="stretch", hide_index=True,
+                         column_config={
+                             "Anteil": st.column_config.NumberColumn("Anteil %", format="%.1f"),
+                             "Anteil vorher": st.column_config.NumberColumn("vorher %", format="%.1f"),
+                             "Beleg": st.column_config.TextColumn("Beleg (meiste Likes)", width="large")})
+            st.caption("'Einzelereignis' = ein Thread trägt ≥ 70 % des Anstiegs: eher ein virales "
+                       "Posting oder ein gezielt gespeicherter Thread als ein Trend. Erst ein "
+                       "'breiter Anstieg' über mehrere Threads und Märkte spricht für ein echtes "
+                       "Diskursereignis — dann im Material nachlesen, was passiert ist.")
+        st.markdown("**Anteil je Thema und Zeitraum (%)**")
+        _shr = _tl["anteile"]
+        try:
+            st.dataframe(_shr.style.background_gradient(cmap="Blues", axis=None)
+                         .format("{:.1f}", na_rep="–"), width="stretch")
+        except Exception:
+            st.dataframe(_shr, width="stretch")
+        tc1, tc2 = st.columns(2)
+        _tl_t = tc1.selectbox("Thema im Verlauf", list(_shr.index), key="tl_theme")
+        tc1.line_chart(_shr.loc[_tl_t].rename("Anteil %"), height=220)
+        tc2.markdown("Datenbasis je Zeitraum (relevante Beiträge)")
+        tc2.bar_chart(_tl["volumen"].set_index("Zeitraum")["Relevante Beiträge"], height=220)
+        st.download_button(
+            "Zeitverlauf als Excel", frames_to_xlsx({
+                "Anstiege": _tl["spruenge"], "Anteile_Prozent": _shr.reset_index(names="Thema"),
+                "Beitraege": _tl["treffer"].reset_index(names="Thema"), "Basis": _tl["volumen"],
+                "Methode": pd.DataFrame({"Regel": [
+                    f"Zeiteinheit: {_tl['gran']}; nur exakt datierte, relevante Beiträge",
+                    "Anteil = Beiträge mit Thema / alle relevanten Beiträge im Zeitraum",
+                    "Bericht/Transkript zählt je Thema einmal",
+                    f"Anstieg: Anteil ≥ {TL_MIN_FACTOR:g}× Anteil aller früheren Zeiträume, "
+                    f"≥ {TL_MIN_HITS} Beiträge, z ≥ {TL_MIN_Z:g}, Vorgeschichte ≥ {TL_THIN_BASE} Beiträge",
+                    "Einzelereignis: ein Thread trägt ≥ 70 % des Anstiegs",
+                    "Korpus ist eine gesammelte Stichprobe, keine Vollerhebung: Anstiege sind "
+                    "Hinweise zum Nachlesen, keine Marktmessung"]})}),
+            file_name=f"{_proj}_zeitverlauf_{_stamp}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # ── Export ──────────────────────────────────────────────────────────────────
 sub_step("Export für das Qual Coding Tool",
